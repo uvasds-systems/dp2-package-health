@@ -37,6 +37,7 @@ select
     pr_number,
     author_login,
     is_bot,
+    author_association,
     state,
     created_at,
     updated_at,

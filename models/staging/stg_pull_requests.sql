@@ -8,6 +8,8 @@ select
     (payload->>'number')::bigint as pr_number,
     payload->'user'->>'login' as author_login,
     coalesce((payload->'user'->>'type') = 'Bot' or (payload->'user'->>'login') like '%[bot]', false) as is_bot,
+    -- the author's relationship to the repo at fetch time (MEMBER, CONTRIBUTOR, NONE, ...)
+    payload->>'author_association' as author_association,
     payload->>'state' as state,
     (payload->>'created_at')::timestamptz as created_at,
     (payload->>'updated_at')::timestamptz as updated_at,

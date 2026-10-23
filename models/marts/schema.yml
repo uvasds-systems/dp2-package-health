@@ -23,6 +23,8 @@ models:
         description: PR author login.
       - name: is_bot
         description: PR author is a bot.
+      - name: author_association
+        description: Author's relationship to the repo at fetch time; OWNER, MEMBER, and COLLABORATOR count as maintainers, all others as outside contributors.
       - name: state
         description: open or closed.
         data_tests:
@@ -113,30 +115,28 @@ models:
         description: True for the run month, which is incomplete.
 
   - name: mart_health_inputs
-    description: One row per repo; one column per candidate health metric. All rates, shares, medians, or slopes.
+    description: >
+      One row per repo; one column per Task 5 scored metric (all rates, shares, or
+      slopes), plus two descriptive volume rates reported by Task 4 and not scored.
     columns:
       - name: repo
         description: owner/name
         data_tests: [unique, not_null]
-      - name: commits_per_week
-        description: Activity. Commits in window / (days in window / 7). Higher is healthier.
-      - name: commit_trend
-        description: Activity trend. regr_slope(commits, month_index) over complete months. Higher is healthier.
       - name: pct_reviewed_within_7d
-        description: Responsiveness. Share of PRs created at least 7 days before run time that got a first review within 7 days. Higher is healthier.
-      - name: median_hours_to_first_review
-        description: Responsiveness. Median hours to first review, reviewed PRs only. Lower is healthier.
-      - name: pct_merged_with_approval
-        description: Responsiveness. Share of merged PRs with an approving review. Higher is healthier.
-      - name: median_hours_to_merge
-        description: Throughput. Median hours to merge, merged PRs only. Lower is healthier.
-      - name: merge_rate
-        description: Throughput. Merged / (merged + closed unmerged). Higher is healthier.
+        description: Responsiveness. Share of PRs created at least 7 days before run time that got a non-author, non-bot review within 7 days (never-reviewed PRs count as no). Higher is healthier.
+      - name: merge_rate_external
+        description: Throughput. Merged / (merged + closed unmerged) for PRs by outside contributors (non-bot, author_association not OWNER, MEMBER, or COLLABORATOR). Higher is healthier.
       - name: pct_open_stale
         description: Backlog. Share of open PRs with no activity in 180+ days. Lower is healthier.
-      - name: releases_per_year
-        description: Release cadence. Releases (including prereleases) / (days in window / 365.25). Higher is healthier.
+      - name: top_author_share
+        description: Contributor base (bus factor). Share of merged PRs authored by the single most prolific non-bot author. Lower is healthier (work is spread out).
+      - name: returning_contributor_share
+        description: Contributor base. Share of non-bot PR authors in the window who opened PRs in 2+ distinct calendar quarters. Higher is healthier.
       - name: release_interval_cv
-        description: Release regularity. Coefficient of variation of days_since_previous. Lower is healthier.
-      - name: active_contributors_per_month
-        description: Contributor base. Mean monthly distinct non-bot PR authors over complete months. Higher is healthier.
+        description: Release cadence. Coefficient of variation of days between releases in the window. Lower is healthier (more regular).
+      - name: contributor_trend_pct
+        description: Trend. regr_slope(active_contributors, month_index) over complete months / mean monthly active contributors; relative growth per month. Higher is healthier.
+      - name: commits_per_week
+        description: Descriptive only, not scored. Commits in window / (days in window / 7).
+      - name: releases_per_year
+        description: Descriptive only, not scored. Releases (including prereleases) / (days in window / 365.25).

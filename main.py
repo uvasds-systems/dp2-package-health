@@ -9,6 +9,8 @@ from pathlib import Path
 
 import duckdb
 import httpx
+import numpy as np
+import pandas as pd
 from prefect import flow, task, get_run_logger, unmapped
 from prefect.futures import as_completed
 from prefect.task_runners import ThreadPoolTaskRunner
@@ -21,6 +23,9 @@ REPOS = ["numpy/numpy", "networkx/networkx", "statsmodels/statsmodels"]
 WINDOW_START = "2024-01-01T00:00:00Z"
 # WINDOW_START = "2026-01-01T00:00:00Z"
 RAW_DIR = Path("data/raw")
+# Always open with plain duckdb.connect(DB_PATH): dbt runs in-process and keeps its
+# connection open, and DuckDB rejects a second connection with different settings
+# (e.g. read_only=True) to the same file.
 DB_PATH = Path("packages.duckdb")
 LOG_DIR = Path("logs")
 DBT_DIR = Path(__file__).parent  # dbt_project.yml and profiles.yml live at the repo root
@@ -207,7 +212,7 @@ def get_since(repo: str, endpoint: str) -> str:
     """Return the _load_state watermark for repo/endpoint, or WINDOW_START."""
     if not DB_PATH.exists():
         return WINDOW_START
-    with duckdb.connect(str(DB_PATH), read_only=True) as con:
+    with duckdb.connect(str(DB_PATH)) as con:
         try:
             row = con.execute(
                 "SELECT max_updated_at FROM _load_state WHERE repo = ? AND endpoint = ?",
@@ -425,15 +430,35 @@ class ValidationError(Exception):
     """One or more Task 4 checks failed."""
 
 
+def _report(title: str, body: str) -> None:
+    """Log one titled section of the Task 4 report."""
+    get_run_logger().info(f"\n{'=' * 78}\n{title}\n{'-' * 78}\n{body}\n")
+
+
+def _table(df) -> str:
+    return df.to_string(index=False)
+
+
+def _short(repo: str) -> str:
+    return repo.split("/")[1]
+
+
+def _fmt_hours(h: float) -> str:
+    """Hours under two days read as hours, longer spans as days."""
+    if h != h:  # NaN
+        return "-"
+    return f"{h:.1f} h" if h < 48 else f"{h / 24:.1f} d"
+
+
 def _check_completeness(con, repos: list[str]) -> list[str]:
     """Reconcile landed files -> raw tables -> staging models; return failures."""
-    logger = get_run_logger()
     failures = []
 
     # 1. Every distinct (repo, id) in data/raw/ is in its raw table
+    rows = []
     for endpoint, (table, id_expr, id_type, _) in RAW_TABLES.items():
         pattern = RAW_DIR / "*" / endpoint / "*.json"
-        rows = con.execute(f"""
+        rows += con.execute(f"""
             WITH landed AS (
                 SELECT repo, ({id_expr})::{id_type} AS id
                 FROM (
@@ -448,56 +473,77 @@ def _check_completeness(con, repos: list[str]) -> list[str]:
             missing AS (SELECT repo, count(*) AS missing
                         FROM (SELECT DISTINCT repo, id FROM landed
                               EXCEPT SELECT repo, id FROM {table}) GROUP BY repo)
-            SELECT repo, f.records, f.distinct_ids, coalesce(r.raw_rows, 0),
+            SELECT repo, '{endpoint}', f.records, f.distinct_ids, coalesce(r.raw_rows, 0),
                    coalesce(m.missing, 0)
             FROM files f LEFT JOIN raw r USING (repo) LEFT JOIN missing m USING (repo)
-            ORDER BY repo
         """).fetchall()
-        for repo, records, distinct_ids, raw_rows, missing in rows:
-            logger.info(
-                f"{repo} {endpoint}: {records} landed records, {distinct_ids} distinct ids, "
-                f"{raw_rows} rows in {table}, {missing} missing"
-            )
-            if missing:
-                failures.append(f"{repo} {endpoint}: {missing} landed records not in {table}")
-            elif raw_rows != distinct_ids:
-                # Files are never deleted, so raw rows without a file mean lost landing data
-                logger.warning(f"{repo} {table} has {raw_rows - distinct_ids} rows with no landed file")
-        for repo in set(repos) - {r[0] for r in rows}:
+        for repo in set(repos) - {r[0] for r in rows if r[1] == endpoint}:
             failures.append(f"{repo} {endpoint}: no landed records")
+    files = pd.DataFrame(rows, columns=["repo", "endpoint", "landed", "distinct", "raw rows", "missing"])
+    files = files.sort_values(["repo", "endpoint"])
+    # Files are never deleted, so raw rows without a file mean lost landing data
+    files["status"] = [
+        "FAIL" if m else "WARN" if raw != d else "ok"
+        for m, raw, d in zip(files.missing, files["raw rows"], files.distinct)
+    ]
+    for r in files[files.missing > 0].itertuples():
+        failures.append(f"{r.repo} {r.endpoint}: {r.missing} landed records not in raw table")
+    files["repo"] = files.repo.map(_short)
+    _report(
+        "1. Landed files -> raw tables",
+        "Every distinct (repo, id) in data/raw/ must be in its raw table. 'landed' counts\n"
+        "records across all pages (a record re-fetched in a later batch appears twice);\n"
+        "'distinct' must equal 'raw rows' with 0 missing. WARN = raw rows with no file.\n\n"
+        + _table(files),
+    )
 
     # 2. Raw row count matches staging, after the rows staging drops on purpose
+    rows = []
     for table, (model, dropped) in STAGING.items():
-        rows = con.execute(f"""
+        rows += con.execute(f"""
             WITH raw AS (
                 SELECT repo, count(*) AS raw_rows,
                        count(*) FILTER (WHERE {dropped or 'false'}) AS dropped
                 FROM {table} GROUP BY repo
             ),
             stg AS (SELECT repo, count(*) AS stg_rows FROM {model} GROUP BY repo)
-            SELECT repo, raw_rows, dropped, coalesce(stg_rows, 0)
-            FROM raw LEFT JOIN stg USING (repo) ORDER BY repo
+            SELECT repo, '{model}', raw_rows, dropped, coalesce(stg_rows, 0)
+            FROM raw LEFT JOIN stg USING (repo)
         """).fetchall()
-        for repo, raw_rows, n_dropped, stg_rows in rows:
-            note = f" ({n_dropped} dropped: {dropped})" if dropped else ""
-            logger.info(f"{repo}: {table} {raw_rows} rows -> {model} {stg_rows} rows{note}")
-            if raw_rows - n_dropped != stg_rows:
-                failures.append(
-                    f"{repo}: {table} has {raw_rows} rows ({n_dropped} dropped by design) "
-                    f"but {model} has {stg_rows}"
-                )
+    stg = pd.DataFrame(rows, columns=["repo", "model", "raw rows", "dropped", "staging rows"])
+    stg = stg.sort_values(["repo", "model"])
+    stg["status"] = ["ok" if r - d == s else "FAIL"
+                     for r, d, s in zip(stg["raw rows"], stg.dropped, stg["staging rows"])]
+    for r in stg[stg.status == "FAIL"].itertuples():
+        failures.append(f"{r.repo} {r.model}: raw - dropped != staging rows")
+    stg["repo"] = stg.repo.map(_short)
+    _report(
+        "2. Raw tables -> staging models",
+        "raw rows - dropped must equal staging rows. Staging drops PENDING reviews and\n"
+        "draft releases by design; nothing else.\n\n" + _table(stg),
+    )
 
     # 3. Commits in every complete month of the window
+    monthly = con.execute("""
+        SELECT repo, count(*) AS "complete months",
+               count(*) FILTER (WHERE commits > 0) AS "months with commits",
+               min(commits) AS "fewest commits", median(commits) AS "median commits"
+        FROM mart_repo_monthly WHERE NOT is_partial_month
+        GROUP BY repo ORDER BY repo
+    """).df()
     empty = con.execute("""
         SELECT repo, strftime(month, '%Y-%m') FROM mart_repo_monthly
         WHERE NOT is_partial_month AND commits = 0 ORDER BY repo, month
     """).fetchall()
-    months = con.execute(
-        "SELECT count(DISTINCT month) FROM mart_repo_monthly WHERE NOT is_partial_month"
-    ).fetchone()[0]
-    for repo, month in empty:
-        failures.append(f"{repo}: no commits in {month}")
-    logger.info(f"Monthly commits: {len(empty)} empty repo-months across {months} complete months")
+    failures += [f"{repo}: no commits in {month}" for repo, month in empty]
+    monthly["status"] = ["ok" if c == m else "FAIL"
+                         for c, m in zip(monthly["months with commits"], monthly["complete months"])]
+    monthly["repo"] = monthly.repo.map(_short)
+    _report(
+        "3. Commits in every complete month",
+        "Every repo needs at least one commit in each complete month since 2024-01\n"
+        "(the current, partial month is exempt).\n\n" + _table(monthly),
+    )
     return failures
 
 
@@ -508,39 +554,38 @@ def _flag_outliers(con, repos: list[str]) -> None:
     (long-lived PRs that eventually merged, release-time commit bursts), and
     the medians and percentiles used downstream are robust to them.
     """
-    logger = get_run_logger()
-
-    merges = con.execute(f"""
-        WITH fences AS (
-            SELECT repo,
-                   quantile_cont(log10(hours_to_merge), 0.25) AS q1,
-                   quantile_cont(log10(hours_to_merge), 0.75) AS q3
-            FROM fct_pull_requests WHERE hours_to_merge > 0 GROUP BY repo
-        )
-        SELECT repo, power(10, q3 + {MERGE_FENCE_K} * (q3 - q1)) AS cutoff_hours,
-               pr_number, author_login, created_at::DATE AS created,
-               merged_at::DATE AS merged, round(hours_to_merge / 24, 1) AS days_to_merge
-        FROM fct_pull_requests JOIN fences USING (repo)
-        WHERE hours_to_merge > power(10, q3 + {MERGE_FENCE_K} * (q3 - q1))
+    merges = con.execute("""
+        SELECT repo, pr_number, author_login, created_at::DATE AS created,
+               merged_at::DATE AS merged, hours_to_merge
+        FROM fct_pull_requests WHERE hours_to_merge > 0
         ORDER BY repo, hours_to_merge DESC
     """).df()
-    logger.info(
-        f"Merge-time outliers: hours_to_merge > 10^(Q3 + {MERGE_FENCE_K}*IQR) of log10(hours), "
-        f"per repo. Kept (not capped or dropped): these are real PRs, and the "
-        f"median/p90 merge times used downstream are robust to them."
+    rows, flagged = [], []
+    for repo, g in merges.groupby("repo"):
+        q1, q3 = np.log10(g.hours_to_merge).quantile([0.25, 0.75])
+        cutoff = 10 ** (q3 + MERGE_FENCE_K * (q3 - q1))
+        hits = g[g.hours_to_merge > cutoff]
+        rows.append({"repo": _short(repo), "merged PRs": len(g),
+                     "cutoff": _fmt_hours(cutoff), "flagged": len(hits)})
+        flagged.append(hits.assign(repo=_short(repo)))
+    flagged = pd.concat(flagged)
+    flagged = pd.DataFrame({
+        "repo": flagged.repo, "PR": flagged.pr_number, "author": flagged.author_login,
+        "created": flagged.created, "merged": flagged.merged,
+        "time to merge": flagged.hours_to_merge.map(_fmt_hours),
+    })
+    _report(
+        "4. Outliers: time to merge",
+        f"Rule: per repo, flag hours_to_merge > 10^(Q3 + {MERGE_FENCE_K} x IQR) of log10(hours).\n"
+        "Log scale because merge times span minutes to years.\n"
+        "Decision: KEEP. These are real PRs that merged after long review; the medians\n"
+        "and p90s used downstream are robust to them.\n\n"
+        + _table(pd.DataFrame(rows))
+        + ("\n\nFlagged PRs (longest first):\n" + _table(flagged) if len(flagged) else ""),
     )
-    for repo in repos:
-        group = merges[merges.repo == repo]
-        if group.empty:
-            logger.info(f"{repo}: no PRs above the merge-time cutoff")
-            continue
-        logger.info(
-            f"{repo}: cutoff {group.cutoff_hours.iloc[0] / 24:.0f} days, {len(group)} PRs flagged\n"
-            + group.drop(columns=["repo", "cutoff_hours"]).to_string(index=False)
-        )
 
     # Weekly spine over complete weeks of the window, so zero-commit weeks count
-    weeks = con.execute(f"""
+    weekly = con.execute(f"""
         WITH run AS (
             SELECT max(fetched_at)::TIMESTAMPTZ AS run_time FROM (
                 {" UNION ALL ".join(f"SELECT fetched_at FROM {t}" for t in STAGING)})
@@ -551,64 +596,70 @@ def _flag_outliers(con, repos: list[str]) -> None:
                 date_trunc('week', run_time) - INTERVAL 1 WEEK,
                 INTERVAL 1 WEEK)) AS week
             FROM stg_commits, run
-        ),
-        weekly AS (
-            SELECT s.repo, s.week::DATE AS week, count(c.sha) AS commits,
-                   count(c.sha) FILTER (WHERE c.is_bot) AS bot_commits
-            FROM spine s
-            LEFT JOIN stg_commits c
-              ON c.repo = s.repo AND date_trunc('week', c.committed_at) = s.week
-            GROUP BY ALL
-        ),
-        fences AS (
-            SELECT repo, quantile_cont(commits, 0.75)
-                       + {COMMIT_FENCE_K} * (quantile_cont(commits, 0.75) - quantile_cont(commits, 0.25))
-                       AS cutoff,
-                   sum(commits) AS window_commits
-            FROM weekly GROUP BY repo
         )
-        SELECT repo, cutoff, window_commits, week, commits, bot_commits
-        FROM weekly JOIN fences USING (repo)
-        WHERE commits > cutoff
-        ORDER BY repo, week
+        SELECT s.repo, s.week::DATE AS week, count(c.sha) AS commits,
+               count(c.sha) FILTER (WHERE c.is_bot) AS bot_commits
+        FROM spine s
+        LEFT JOIN stg_commits c
+          ON c.repo = s.repo AND date_trunc('week', c.committed_at) = s.week
+        GROUP BY ALL ORDER BY s.repo, week
     """).df()
-    logger.info(
-        f"Weekly-commit outliers: commits in a week > Q3 + {COMMIT_FENCE_K}*IQR of that repo's "
-        f"weekly counts. Kept: bursts are real activity (bot commits shown); "
-        f"share of window commits in flagged weeks reported as their effect on commits_per_week."
+    rows, flagged = [], []
+    for repo, g in weekly.groupby("repo"):
+        q1, q3 = g.commits.quantile([0.25, 0.75])
+        cutoff = q3 + COMMIT_FENCE_K * (q3 - q1)
+        hits = g[g.commits > cutoff]
+        rows.append({
+            "repo": _short(repo), "weeks": len(g), "median/week": g.commits.median(),
+            "cutoff": cutoff, "flagged": len(hits),
+            "share of commits": f"{hits.commits.sum() / g.commits.sum():.1%}",
+        })
+        flagged.append(hits.assign(repo=_short(repo)))
+    flagged = pd.concat(flagged)[["repo", "week", "commits", "bot_commits"]]
+    _report(
+        "5. Outliers: commits per week",
+        f"Rule: per repo, flag weeks with commits > Q3 + {COMMIT_FENCE_K} x IQR of weekly counts\n"
+        "(complete weeks since 2024-01-01, zero-commit weeks included).\n"
+        "Decision: KEEP. Bursts are real activity (bot commits shown below); 'share of\n"
+        "commits' is how much of commits_per_week the flagged weeks account for.\n\n"
+        + _table(pd.DataFrame(rows).round(1))
+        + ("\n\nFlagged weeks:\n" + _table(flagged) if len(flagged) else ""),
     )
-    for repo in repos:
-        group = weeks[weeks.repo == repo]
-        if group.empty:
-            logger.info(f"{repo}: no weeks above the commit cutoff")
-            continue
-        share = group.commits.sum() / group.window_commits.iloc[0]
-        logger.info(
-            f"{repo}: cutoff {group.cutoff.iloc[0]:.1f} commits/week, {len(group)} weeks flagged "
-            f"({share:.1%} of window commits)\n"
-            + group[["week", "commits", "bot_commits"]].to_string(index=False)
-        )
 
 
 def _describe(con) -> None:
     """Log per-repo median and p90 review/merge times (from the marts) and rates."""
     stats = con.execute("""
-        SELECT repo,
+        SELECT p.repo,
                count(*) AS prs,
-               median(hours_to_first_review) AS first_review_median_h,
-               quantile_cont(hours_to_first_review, 0.9) AS first_review_p90_h,
+               count(hours_to_first_review) AS reviewed,
+               median(hours_to_first_review) AS review_median,
+               quantile_cont(hours_to_first_review, 0.9) AS review_p90,
                count(*) FILTER (WHERE is_merged) AS merged,
-               median(hours_to_merge) AS merge_median_h,
-               quantile_cont(hours_to_merge, 0.9) AS merge_p90_h
-        FROM fct_pull_requests GROUP BY repo
+               median(hours_to_merge) AS merge_median,
+               quantile_cont(hours_to_merge, 0.9) AS merge_p90,
+               any_value(h.commits_per_week) AS commits_per_week,
+               any_value(h.releases_per_year) AS releases_per_year
+        FROM fct_pull_requests p JOIN mart_health_inputs h USING (repo)
+        GROUP BY p.repo ORDER BY p.repo
     """).df()
-    rates = con.execute(
-        "SELECT repo, commits_per_week, releases_per_year FROM mart_health_inputs"
-    ).df()
-    table = stats.merge(rates, on="repo").set_index("repo").sort_index()
-    get_run_logger().info(
-        "Descriptive statistics (durations in hours; unreviewed/unmerged PRs excluded "
-        "from their duration columns)\n" + table.round(1).T.to_string()
+    stats = stats.set_index(stats.repo.map(_short))
+    table = pd.DataFrame({
+        "PRs opened (since 2024-01)": stats.prs,
+        "PRs reviewed": stats.reviewed,
+        "Time to first review: median": stats.review_median.map(_fmt_hours),
+        "Time to first review: p90": stats.review_p90.map(_fmt_hours),
+        "PRs merged": stats.merged,
+        "Time to merge: median": stats.merge_median.map(_fmt_hours),
+        "Time to merge: p90": stats.merge_p90.map(_fmt_hours),
+        "Commits per week": stats.commits_per_week.round(1),
+        "Releases per year": stats.releases_per_year.round(1),
+    }).T
+    _report(
+        "6. Descriptive statistics",
+        "Durations read from fct_pull_requests (h = hours, d = days). Never-reviewed and\n"
+        "unmerged PRs are excluded from the review and merge times respectively.\n\n"
+        + table.to_string(),
     )
 
 
@@ -618,14 +669,14 @@ def validate(repos: list[str]) -> None:
 
     Raises ValidationError listing every failed completeness check.
     """
-    logger = get_run_logger()
-    with duckdb.connect(str(DB_PATH), read_only=True) as con:
+    with duckdb.connect(str(DB_PATH)) as con:
         failures = _check_completeness(con, repos)
         _flag_outliers(con, repos)
         _describe(con)
     if failures:
+        _report("RESULT: FAIL", "\n".join(failures))
         raise ValidationError(f"{len(failures)} validation checks failed:\n" + "\n".join(failures))
-    logger.info("All completeness checks passed")
+    _report("RESULT: PASS", "All completeness checks passed (sections 1-3).")
 
 
 # One pool for all tasks, so at most 8 GitHub requests are in flight at once

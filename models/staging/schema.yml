@@ -46,6 +46,8 @@ models:
       - name: is_bot
         description: Bot rule applied to the PR author.
         data_tests: [not_null]
+      - name: author_association
+        description: author_association from GitHub at fetch time (OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, FIRST_TIME_CONTRIBUTOR, FIRST_TIMER, NONE).
       - name: state
         description: open or closed.
         data_tests:
