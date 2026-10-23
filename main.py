@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+import boto3
 import duckdb
 import httpx
 import matplotlib
@@ -40,6 +41,8 @@ DBT_DIR = Path(__file__).parent  # dbt_project.yml and profiles.yml live at the 
 ODOMETER = Path("odometer.txt")
 HEALTH_MODEL = Path(__file__).parent / "health_model.yml"
 PER_PAGE = 100
+S3_BUCKET = "uvasds-systems"
+S3_PREFIX = "ds3022/dp2/nem2p/"
 RATE_LIMIT_FLOOR = 50  # pause before the hourly budget reaches zero
 
 # Landing folder -> (raw table, natural key, key type, updated_at source) for Task 2
@@ -1053,6 +1056,20 @@ def plot(repos: list[str]) -> list[str]:
     return [str(p) for p in paths]
 
 
+@task(name="publish_plots")
+def publish_plots(paths: list[str]) -> list[str]:
+    """Task 7: upload the plot PNGs to S3 as public-read objects and return their URLs."""
+    s3 = boto3.client("s3")
+    urls = []
+    for p in map(Path, paths):
+        key = S3_PREFIX + p.name
+        s3.upload_file(str(p), S3_BUCKET, key,
+                       ExtraArgs={"ACL": "public-read", "ContentType": "image/png"})
+        urls.append(f"https://{S3_BUCKET}.s3.amazonaws.com/{key}")
+        get_run_logger().info(f"Uploaded {p} -> {urls[-1]}")
+    return urls
+
+
 # One pool for all tasks, so at most 8 GitHub requests are in flight at once
 @flow(name="nem2p-package-health", task_runner=ThreadPoolTaskRunner(max_workers=8))
 def package_health(repos: list[str] = REPOS) -> None:
@@ -1091,7 +1108,11 @@ def package_health(repos: list[str] = REPOS) -> None:
 
             # Task 6: Plot
             with log_to_file("6_plot.log"):
-                plot(repos)
+                paths = plot(repos)
+
+            # Task 7: Publish plots to S3
+            with log_to_file("7_publish.log"):
+                publish_plots(paths)
 
             logger.info("Run complete")
         finally:
