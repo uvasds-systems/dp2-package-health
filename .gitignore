@@ -1,3 +1,8 @@
 storage*
 github*
 CLAUDE.md
+logs/
+data/
+odometer.txt
+*.duckdb
+*.duckdb.wal
