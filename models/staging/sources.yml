@@ -1,0 +1,18 @@
+version: 2
+
+sources:
+  - name: raw
+    description: >
+      Raw GitHub API records loaded into packages.duckdb by Task 2 (load_raw in main.py).
+      dbt does not load these tables; it only reads them. One row per record, with the
+      full GitHub JSON in `payload`.
+    schema: main
+    tables:
+      - name: raw_commits
+        description: One row per commit (id = sha).
+      - name: raw_pull_requests
+        description: One row per pull request (id = number).
+      - name: raw_pr_reviews
+        description: One row per PR review (id = review id).
+      - name: raw_releases
+        description: One row per release (id = release id).

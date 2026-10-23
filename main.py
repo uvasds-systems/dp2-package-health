@@ -11,6 +11,7 @@ import duckdb
 import httpx
 from prefect import flow, task, get_run_logger, unmapped
 from prefect.tasks import exponential_backoff
+from prefect_dbt import PrefectDbtRunner, PrefectDbtSettings
 
 API = "https://api.github.com"
 REPOS = ["numpy/numpy", "networkx/networkx", "statsmodels/statsmodels"]
@@ -20,6 +21,7 @@ WINDOW_START = "2024-01-01T00:00:00Z"
 RAW_DIR = Path("data/raw")
 DB_PATH = Path("packages.duckdb")
 LOG_DIR = Path("logs")
+DBT_DIR = Path(__file__).parent  # dbt_project.yml and profiles.yml live at the repo root
 ODOMETER = Path("odometer.txt")
 PER_PAGE = 100
 RATE_LIMIT_FLOOR = 50  # pause before the hourly budget reaches zero
@@ -379,7 +381,19 @@ def load_raw() -> dict[str, int]:
     return after
 
 
-@flow(name="package-health")
+@task(log_prints=True)
+def dbt_build():
+    """Run `dbt build` (models + tests); raises if any model or test fails."""
+    runner = PrefectDbtRunner(
+        settings=PrefectDbtSettings(
+            project_dir=str(DBT_DIR),
+            profiles_dir=str(DBT_DIR),
+        )
+    )
+    return runner.invoke(["build"])
+
+
+@flow(name="nem2p-package-health")
 def package_health(repos: list[str] = REPOS) -> None:
     logger = get_run_logger()
     odometer.reset()
@@ -402,6 +416,10 @@ def package_health(repos: list[str] = REPOS) -> None:
             # Task 2: Load
             with log_to_file("2_load.log"):
                 load_raw()
+
+            # Task 3: dbt build (dbt also writes its own logs/dbt.log)
+            with log_to_file("3_dbt.log"):
+                dbt_build()
 
             logger.info("Run complete")
         finally:

@@ -1,5 +1,6 @@
 dbt-core
 dbt-duckdb
+prefect-dbt==0.7.25
 prefect==3.9.0
 httpx
 pandas

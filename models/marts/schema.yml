@@ -1,0 +1,142 @@
+version: 2
+
+# Run time = max(fetched_at) across the raw tables (macro run_time()).
+# Durations: date_diff('second', start, end) / 3600.0 for hours, date_diff('day', ...) for days.
+
+models:
+  - name: fct_pull_requests
+    description: >
+      One row per PR created on or after the window start. Open PRs are kept and flagged
+      (is_open); their merge/close durations are NULL, so medians of those durations
+      cover only PRs that actually merged/closed.
+    data_tests:
+      - unique:
+          column_name: "repo || '#' || pr_number"
+    columns:
+      - name: repo
+        description: owner/name
+        data_tests: [not_null]
+      - name: pr_number
+        description: PR number.
+        data_tests: [not_null]
+      - name: author_login
+        description: PR author login.
+      - name: is_bot
+        description: PR author is a bot.
+      - name: state
+        description: open or closed.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ['open', 'closed']
+      - name: created_at
+        description: When the PR was opened.
+      - name: updated_at
+        description: Last activity on the PR.
+      - name: closed_at
+        description: When the PR was closed; null if open.
+      - name: merged_at
+        description: When the PR was merged; null unless merged.
+      - name: is_merged
+        description: merged_at IS NOT NULL.
+      - name: is_closed_unmerged
+        description: state = 'closed' AND merged_at IS NULL.
+      - name: is_open
+        description: state = 'open' (open at run time).
+      - name: first_review_at
+        description: Earliest review submitted_at, excluding reviews by the PR author and by bots.
+      - name: hours_to_first_review
+        description: Hours from created_at to first_review_at; NULL if never reviewed.
+      - name: reviewed_within_7d
+        description: hours_to_first_review <= 168; false if never reviewed.
+      - name: hours_to_merge
+        description: Hours from created_at to merged_at; NULL unless merged.
+      - name: hours_to_close
+        description: Hours from created_at to closed_at, merged or not; NULL if open.
+      - name: is_stale
+        description: Open and updated_at more than 180 days before run time.
+      - name: has_approving_review
+        description: Any non-author, non-bot review with state APPROVED.
+
+  - name: fct_releases
+    description: One row per published release on or after the window start.
+    data_tests:
+      - unique:
+          column_name: "repo || '#' || release_id"
+    columns:
+      - name: repo
+        description: owner/name
+        data_tests: [not_null]
+      - name: release_id
+        description: Release id.
+        data_tests: [not_null]
+      - name: tag_name
+        description: Git tag of the release.
+      - name: published_at
+        description: When the release was published.
+      - name: is_prerelease
+        description: GitHub prerelease flag.
+      - name: days_since_previous
+        description: Days since the repo's previous release (computed before the window filter).
+
+  - name: mart_repo_monthly
+    description: >
+      Repo x month from January 2024 through the run month. Each event is counted in the
+      month it happened. Months without activity show 0.
+    data_tests:
+      - unique:
+          column_name: "repo || '#' || month"
+    columns:
+      - name: repo
+        description: owner/name
+        data_tests: [not_null]
+      - name: month
+        description: First day of the month (UTC).
+        data_tests: [not_null]
+      - name: prs_opened
+        description: PRs created this month.
+      - name: prs_merged
+        description: PRs merged this month.
+      - name: prs_closed_unmerged
+        description: PRs closed without merging this month.
+      - name: merge_ratio
+        description: prs_merged / (prs_merged + prs_closed_unmerged); NULL when the denominator is 0.
+      - name: median_first_review_hours
+        description: Median hours_to_first_review of PRs opened this month; unreviewed PRs are excluded.
+      - name: median_merge_hours
+        description: Median hours_to_merge of PRs merged this month.
+      - name: commits
+        description: Commits by commit.author.date in this month.
+      - name: active_contributors
+        description: Distinct non-bot PR authors who opened a PR this month.
+      - name: is_partial_month
+        description: True for the run month, which is incomplete.
+
+  - name: mart_health_inputs
+    description: One row per repo; one column per candidate health metric. All rates, shares, medians, or slopes.
+    columns:
+      - name: repo
+        description: owner/name
+        data_tests: [unique, not_null]
+      - name: commits_per_week
+        description: Activity. Commits in window / (days in window / 7). Higher is healthier.
+      - name: commit_trend
+        description: Activity trend. regr_slope(commits, month_index) over complete months. Higher is healthier.
+      - name: pct_reviewed_within_7d
+        description: Responsiveness. Share of PRs created at least 7 days before run time that got a first review within 7 days. Higher is healthier.
+      - name: median_hours_to_first_review
+        description: Responsiveness. Median hours to first review, reviewed PRs only. Lower is healthier.
+      - name: pct_merged_with_approval
+        description: Responsiveness. Share of merged PRs with an approving review. Higher is healthier.
+      - name: median_hours_to_merge
+        description: Throughput. Median hours to merge, merged PRs only. Lower is healthier.
+      - name: merge_rate
+        description: Throughput. Merged / (merged + closed unmerged). Higher is healthier.
+      - name: pct_open_stale
+        description: Backlog. Share of open PRs with no activity in 180+ days. Lower is healthier.
+      - name: releases_per_year
+        description: Release cadence. Releases (including prereleases) / (days in window / 365.25). Higher is healthier.
+      - name: release_interval_cv
+        description: Release regularity. Coefficient of variation of days_since_previous. Lower is healthier.
+      - name: active_contributors_per_month
+        description: Contributor base. Mean monthly distinct non-bot PR authors over complete months. Higher is healthier.

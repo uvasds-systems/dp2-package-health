@@ -4,4 +4,6 @@ package_health:
       type: duckdb
       path: packages.duckdb
       threads: 1
+      settings:
+        TimeZone: UTC    # GitHub timestamps are UTC; month boundaries are computed in UTC
   target: dev

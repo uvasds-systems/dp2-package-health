@@ -1,0 +1,126 @@
+version: 2
+
+# Bot rule (applied to commit authors, PR authors, and reviewers):
+#   is_bot = user.type = 'Bot' OR user.login LIKE '%[bot]'
+# A null user (unlinked commit email, deleted account) gives is_bot = false.
+# Every staging model keeps the latest row per (repo, id) by fetched_at.
+
+models:
+  - name: stg_commits
+    description: One row per commit, typed from raw_commits.
+    data_tests:
+      - unique:
+          column_name: "repo || '#' || sha"
+    columns:
+      - name: repo
+        description: owner/name
+        data_tests: [not_null]
+      - name: sha
+        description: Commit SHA (natural key).
+        data_tests: [not_null]
+      - name: author_login
+        description: GitHub login of the commit author; null when the commit email isn't linked to an account.
+      - name: is_bot
+        description: Bot rule applied to the commit author.
+        data_tests: [not_null]
+      - name: committed_at
+        description: commit.author.date (UTC).
+        data_tests: [not_null]
+      - name: fetched_at
+        description: When the landing file was fetched.
+
+  - name: stg_pull_requests
+    description: One row per pull request, typed from raw_pull_requests.
+    data_tests:
+      - unique:
+          column_name: "repo || '#' || pr_number"
+    columns:
+      - name: repo
+        description: owner/name
+        data_tests: [not_null]
+      - name: pr_number
+        description: PR number (natural key within a repo).
+        data_tests: [not_null]
+      - name: author_login
+        description: user.login of the PR author.
+      - name: is_bot
+        description: Bot rule applied to the PR author.
+        data_tests: [not_null]
+      - name: state
+        description: open or closed.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['open', 'closed']
+      - name: created_at
+        description: When the PR was opened (UTC).
+        data_tests: [not_null]
+      - name: updated_at
+        description: Last activity on the PR (UTC).
+      - name: closed_at
+        description: When the PR was closed, merged or not; null if open.
+      - name: merged_at
+        description: When the PR was merged; null unless merged.
+      - name: fetched_at
+        description: When the landing file was fetched.
+
+  - name: stg_pr_reviews
+    description: One row per submitted PR review, typed from raw_pr_reviews. PENDING reviews are dropped.
+    data_tests:
+      - unique:
+          column_name: "repo || '#' || review_id"
+      - relationships:
+          column_name: "repo || '#' || pr_number"
+          arguments:
+            to: ref('stg_pull_requests')
+            field: "repo || '#' || pr_number"
+    columns:
+      - name: repo
+        description: owner/name
+        data_tests: [not_null]
+      - name: review_id
+        description: Review id (natural key).
+        data_tests: [not_null]
+      - name: pr_number
+        description: PR number, parsed from the trailing number of pull_request_url.
+        data_tests: [not_null]
+      - name: reviewer_login
+        description: user.login of the reviewer; null for deleted accounts.
+      - name: is_bot
+        description: Bot rule applied to the reviewer.
+        data_tests: [not_null]
+      - name: state
+        description: Review state.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['APPROVED', 'CHANGES_REQUESTED', 'COMMENTED', 'DISMISSED']
+      - name: submitted_at
+        description: When the review was submitted (UTC).
+        data_tests: [not_null]
+      - name: fetched_at
+        description: When the landing file was fetched.
+
+  - name: stg_releases
+    description: One row per published (non-draft) release, typed from raw_releases.
+    data_tests:
+      - unique:
+          column_name: "repo || '#' || release_id"
+    columns:
+      - name: repo
+        description: owner/name
+        data_tests: [not_null]
+      - name: release_id
+        description: Release id (natural key).
+        data_tests: [not_null]
+      - name: tag_name
+        description: Git tag of the release.
+      - name: published_at
+        description: When the release was published (UTC).
+        data_tests: [not_null]
+      - name: prerelease
+        description: True for release candidates, betas, etc.
+      - name: fetched_at
+        description: When the landing file was fetched.
