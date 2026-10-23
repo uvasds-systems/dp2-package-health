@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import textwrap
 import threading
 import time
 from contextlib import contextmanager
@@ -9,8 +10,14 @@ from pathlib import Path
 
 import duckdb
 import httpx
+import matplotlib
+matplotlib.use("Agg")  # no display; tasks run in worker threads
+import matplotlib.dates as mdates
+import matplotlib.patheffects as pe
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import seaborn as sns
 import yaml
 from prefect import flow, task, get_run_logger, unmapped
 from prefect.futures import as_completed
@@ -786,6 +793,266 @@ def model_health() -> pd.DataFrame:
     return out
 
 
+PLOT_DIR = Path("plots")
+# One fixed color per repo (in flow order), used by every plot
+PALETTE = ["#2f6fd0", "#e0632e", "#1a9c6c", "#8b5cf6", "#d97706"]
+INK, MUTED, GRID = "#111827", "#6b7280", "#e5e7eb"
+# Metric -> (short label, value format, phrase for the ranking notes)
+METRIC_TEXT = {
+    "pct_reviewed_within_7d": ("reviewed ≤ 7 d", "{:.0%}", "{:.0%} of PRs reviewed within 7 days"),
+    "merge_rate_external": ("outside merge rate", "{:.0%}", "{:.0%} of outside PRs merged"),
+    "pct_open_stale": ("open PRs stale 180 d+", "{:.0%}", "{:.0%} of open PRs stale 180+ days"),
+    "top_author_share": ("top-author share", "{:.0%}", "top author has {:.0%} of merges"),
+    "returning_contributor_share": ("returning authors", "{:.0%}", "{:.0%} of authors return"),
+    "release_interval_cv": ("release-gap CV", "{:.2f}", "release-gap CV {:.2f}"),
+    "contributor_trend_pct": ("author trend", "{:+.1%}/mo", "active authors {:+.1%}/mo"),
+}
+# mart_repo_monthly column -> (panel title, y-axis label, scale)
+TREND_PANELS = {
+    "commits": ("Commits", "commits / month", "count"),
+    "prs_opened": ("PRs opened", "PRs / month", "count"),
+    "prs_merged": ("PRs merged", "PRs / month", "count"),
+    "prs_closed_unmerged": ("PRs closed unmerged", "PRs / month", "count"),
+    "active_contributors": ("Active PR authors", "authors / month", "count"),
+    "merge_ratio": ("Merge ratio", "merged ÷ (merged + closed)", "share"),
+    "median_first_review_hours": ("Median time to first review", "time (log scale)", "hours"),
+    "median_merge_hours": ("Median time to merge", "time (log scale)", "hours"),
+}
+HOUR_TICKS = {1: "1 h", 6: "6 h", 24: "1 d", 168: "1 wk", 720: "1 mo", 4380: "6 mo"}
+
+
+def _style() -> None:
+    sns.set_theme(style="whitegrid", rc={
+        "font.size": 10, "text.color": INK, "axes.edgecolor": GRID, "axes.labelcolor": MUTED,
+        "axes.titlesize": 12.5, "axes.titleweight": "bold", "axes.titlelocation": "left",
+        "axes.titlecolor": INK, "axes.spines.top": False, "axes.spines.right": False,
+        "axes.spines.left": False, "grid.color": GRID, "xtick.color": MUTED,
+        "ytick.color": MUTED, "savefig.dpi": 150, "savefig.facecolor": "white",
+    })
+
+
+def _header(fig, title: str, subtitle: str, y: float = 0.97) -> None:
+    fig.text(0.012, y, title, fontsize=18, fontweight="bold", va="top")
+    fig.text(0.012, y - 0.045, subtitle, fontsize=10.5, color=MUTED, va="top")
+
+
+def _hours_axis(ax, axis: str = "y") -> None:
+    """Log scale with ticks at familiar durations."""
+    getattr(ax, f"set_{axis}scale")("log")
+    target = ax.yaxis if axis == "y" else ax.xaxis
+    target.set_major_locator(matplotlib.ticker.FixedLocator(list(HOUR_TICKS)))
+    target.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: HOUR_TICKS.get(v, "")))
+    target.set_minor_locator(matplotlib.ticker.NullLocator())
+
+
+def _ranked_legend(fig_or_ax, order: list[str], labels: dict, colors: dict, marker: str, **kw):
+    handles = [plt.Line2D([], [], color=colors[r], marker=marker, lw=2.5 if marker == "" else 0,
+                          markersize=10) for r in order]
+    return fig_or_ax.legend(handles, [labels[r] for r in order], frameon=False, **kw)
+
+
+def _ranking_notes(ranking: pd.DataFrame, inputs: pd.DataFrame, model: pd.DataFrame) -> list[str]:
+    """One sentence per repo (where it gains and loses most weighted points) plus one on weights."""
+    dim_w = model.drop_duplicates("dimension").set_index("dimension").dim_weight
+    # Each dimension is described by its most heavily weighted metric
+    lead = model.sort_values("weight", ascending=False).drop_duplicates("dimension").set_index("dimension").metric
+    sub = ranking.set_index("repo")[dim_w.index]
+    name = lambda dim: dim.replace("_", " ")
+    fact = lambda repo, dim: METRIC_TEXT[lead[dim]][2].format(inputs.at[repo, lead[dim]])
+
+    notes = []
+    for r in ranking.itertuples():
+        gained = (sub.loc[r.repo] * dim_w).sort_values(ascending=False).index[:2]
+        lost = ((100 - sub.loc[r.repo]) * dim_w).sort_values(ascending=False).index[0]
+        notes.append(
+            f"{_short(r.repo)} ({r.score:.1f}): strongest on {name(gained[0])} "
+            f"({fact(r.repo, gained[0])}) and {name(gained[1])} ({fact(r.repo, gained[1])}); "
+            f"loses most on {name(lost)} ({fact(r.repo, lost)})."
+        )
+    top = dim_w.sort_values(ascending=False)
+    same = (ranking["rank"] == ranking.equal_weight_rank).all()
+    share = (f"{top.iloc[0]:.0%} of the score each" if np.isclose(top.iloc[0], top.iloc[1])
+             else f"{top.iloc[0]:.0%} and {top.iloc[1]:.0%} of the score")
+    notes.append(
+        f"Weights: {name(top.index[0])} and {name(top.index[1])} carry {share}; "
+        f"{name(top.index[-1])} only {top.iloc[-1]:.0%}. "
+        + ("Weighting every metric equally gives the same order."
+           if same else "Weighting every metric equally changes the order.")
+    )
+    return notes
+
+
+def _plot_profile(ranking, inputs, model, colors, labels, path: Path) -> None:
+    """Small-multiples bars: one panel per dimension, repos in rank order, plus ranking notes."""
+    order = list(ranking.repo)
+    dims = list(model.dimension.unique())
+    dim_w = model.drop_duplicates("dimension").set_index("dimension").dim_weight
+    sub = ranking.set_index("repo")
+    ylabels = [f"#{sub.at[r, 'rank']}  {_short(r)}" for r in order]
+
+    fig = plt.figure(figsize=(18, 9.5))
+    gs = fig.add_gridspec(2, 4, width_ratios=[1, 1, 1, 1.35], left=0.075, right=0.985,
+                          top=0.80, bottom=0.08, wspace=0.42, hspace=0.62)
+    for i, dim in enumerate(dims):
+        ax = fig.add_subplot(gs[i // 3, i % 3])
+        metrics = model[model.dimension == dim]
+        data = pd.DataFrame({"repo": order, "subscore": sub.loc[order, dim].values})
+        sns.barplot(data=data, x="subscore", y="repo", hue="repo", palette=colors, order=order,
+                    hue_order=order, legend=False, width=0.62, saturation=1, ax=ax)
+        for j, r in enumerate(order):
+            raw = " · ".join(METRIC_TEXT[m][1].format(inputs.at[r, m]) for m in metrics.metric)
+            ax.annotate(f"{data.subscore[j]:.0f}", (data.subscore[j], j), xytext=(5, 0),
+                        textcoords="offset points", va="center", fontweight="bold", fontsize=10)
+            ax.annotate(raw, (data.subscore[j], j), xytext=(30, 0), textcoords="offset points",
+                        va="center", color=MUTED, fontsize=9)
+        ax.set_title(f"{dim.replace('_', ' ').capitalize()}  ·  {dim_w[dim]:.0%} of score", pad=24)
+        arrows = " · ".join(f"{METRIC_TEXT[m][0]} {'↑' if h == 'higher' else '↓'}"
+                            for m, h in zip(metrics.metric, metrics.healthier))
+        ax.text(0, 1.04, arrows, transform=ax.transAxes, color=MUTED, fontsize=9)
+        ax.set(xlim=(0, 175), xticks=[0, 50, 100], xlabel="subscore (0-100, 100 = best of three)",
+               ylabel="")
+        ax.set_yticks(range(len(order)), ylabels)
+        ax.grid(axis="y", visible=False)
+        ax.tick_params(axis="y", length=0)
+        for t, r in zip(ax.get_yticklabels(), order):
+            t.set(color=colors[r], fontweight="bold")
+
+    # Ranking and the reasons behind it
+    ax = fig.add_subplot(gs[:, 3])
+    ax.axis("off")
+    ax.text(0, 1.0, "Final ranking", fontsize=14, fontweight="bold", va="top")
+    y = 0.93
+    for r in ranking.itertuples():
+        ax.text(0, y, f"#{r.rank}", fontsize=20, fontweight="bold", color=colors[r.repo], va="top")
+        ax.text(0.13, y, _short(r.repo), fontsize=20, fontweight="bold", va="top")
+        ax.text(1.0, y, f"{r.score:.1f}", fontsize=20, color=colors[r.repo], ha="right", va="top")
+        y -= 0.075
+    ax.text(0, y + 0.012, "composite score, 0-100", color=MUTED, fontsize=9, va="top")
+    y -= 0.05
+    ax.text(0, y, "Why this order", fontsize=14, fontweight="bold", va="top")
+    y -= 0.05
+    for note in _ranking_notes(ranking, inputs, model):
+        lines = textwrap.wrap(note, 48)
+        ax.text(0, y, "•", fontsize=11, va="top")
+        ax.text(0.045, y, "\n".join(lines), fontsize=10.5, va="top", linespacing=1.45)
+        y -= 0.034 * len(lines) + 0.025
+
+    _header(fig, "Package health by dimension",
+            "Bars = dimension subscore (metrics min-max scaled across the three repos, weighted per "
+            "health_model.yml) · gray = raw metric value · ↑/↓ = direction that is healthier · "
+            "panels ordered healthiest first")
+    fig.savefig(path)
+    plt.close(fig)
+
+
+def _plot_trends(monthly, order, colors, labels, path: Path) -> None:
+    """Monthly small multiples: one panel per mart_repo_monthly metric, one line per repo."""
+    monthly = monthly.assign(month=pd.to_datetime(monthly.month))
+    complete = monthly[~monthly.is_partial_month].copy()
+    partial = monthly.loc[monthly.is_partial_month, "month"].min()
+
+    fig, axes = plt.subplots(2, 4, figsize=(18, 9), sharex=True)
+    fig.subplots_adjust(left=0.05, right=0.985, top=0.83, bottom=0.07, wspace=0.28, hspace=0.38)
+    for ax, (col, (title, ylabel, scale)) in zip(axes.flat, TREND_PANELS.items()):
+        data = monthly if scale != "hours" else monthly[monthly[col] > 0]
+        sns.scatterplot(data=data, x="month", y=col, hue="repo", palette=colors, hue_order=order,
+                        s=14, alpha=0.3, linewidth=0, legend=False, ax=ax)
+        complete["smooth"] = complete.groupby("repo")[col].transform(
+            lambda s: s.rolling(3, center=True, min_periods=1).mean())
+        sns.lineplot(data=complete, x="month", y="smooth", hue="repo", palette=colors,
+                     hue_order=order, lw=2.2, legend=False, ax=ax)
+        if pd.notna(partial):
+            ax.axvspan(partial, partial + pd.offsets.MonthEnd(1), color=GRID, alpha=0.6, lw=0)
+        if scale == "hours":
+            _hours_axis(ax)
+        elif scale == "share":
+            ax.yaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1.0))
+            ax.set_ylim(0, 1.02)
+        else:
+            ax.set_ylim(bottom=0)
+        ax.set(title=title, xlabel="", ylabel=ylabel)
+        ax.grid(axis="x", visible=False)
+        ax.xaxis.set_major_locator(mdates.MonthLocator(bymonth=[1, 7]))
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%b '%y"))
+
+    _ranked_legend(fig, order, labels, colors, marker="", loc="upper right",
+                   bbox_to_anchor=(0.985, 0.99), ncol=len(order), fontsize=11)
+    span = f"{monthly.month.min():%b %Y} – {monthly.month.max():%b %Y}"
+    _header(fig, "Monthly activity, throughput, and responsiveness",
+            f"{span} · lines = 3-month rolling mean of complete months, dots = raw monthly values · "
+            "shaded = current partial month · legend in rank order (score)")
+    fig.savefig(path)
+    plt.close(fig)
+
+
+def _plot_relationship(monthly, order, colors, labels, path: Path) -> None:
+    """Bubble chart per repo-month: review speed vs. merge ratio, sized by active authors."""
+    data = monthly[~monthly.is_partial_month & (monthly.median_first_review_hours > 0)].dropna(
+        subset=["merge_ratio"])
+    vmax = data.active_contributors.max()
+    smax = 900  # marker area for the busiest month; area is proportional to authors
+
+    fig, ax = plt.subplots(figsize=(13, 8.5))
+    fig.subplots_adjust(left=0.08, right=0.97, top=0.84, bottom=0.09)
+    sns.scatterplot(data=data, x="median_first_review_hours", y="merge_ratio", hue="repo",
+                    hue_order=order, palette=colors, size="active_contributors",
+                    sizes=(0, smax), size_norm=(0, vmax), alpha=0.45, edgecolor="white",
+                    linewidth=0.8, legend=False, ax=ax)
+    # Each repo's typical month: median of its monthly values
+    typical = data.groupby("repo")[["median_first_review_hours", "merge_ratio"]].median()
+    for r in order:
+        x, y = typical.loc[r]
+        ax.scatter(x, y, s=170, color=colors[r], edgecolor=INK, linewidth=1.6, zorder=5)
+        ax.annotate(labels[r], (x, y), xytext=(10, 8), textcoords="offset points",
+                    fontsize=11.5, fontweight="bold", color=colors[r], zorder=6,
+                    path_effects=[pe.withStroke(linewidth=3.5, foreground="white")])
+    _hours_axis(ax, "x")
+    ax.yaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1.0))
+    ax.set(xlabel="median time to first review (log scale)",
+           ylabel="merge ratio: merged ÷ (merged + closed unmerged)")
+    ax.text(0.01, 0.98, "upper left = healthier: faster review, more PRs merged", transform=ax.transAxes,
+            color=MUTED, fontsize=10, va="top")
+
+    repo_legend = _ranked_legend(ax, order, labels, colors, marker="o", loc="lower left",
+                                 title="rank (score)", fontsize=10.5, title_fontsize=10)
+    ax.add_artist(repo_legend)
+    steps = [v for v in (10, 25, 50, 100, 200) if v <= vmax][-3:]
+    sizes = [plt.scatter([], [], s=smax * v / vmax, color="#9ca3af", alpha=0.5) for v in steps]
+    ax.legend(sizes, [f"{v} authors" for v in steps], loc="lower right", frameon=False,
+              title="active PR authors / month", labelspacing=1.6, borderpad=1.2,
+              fontsize=10, title_fontsize=10)
+
+    _header(fig, "Review speed vs. merge ratio, by month",
+            "One bubble per repo-month (complete months) · area = active PR authors that month · "
+            "outlined dot = repo's median month", y=0.965)
+    fig.savefig(path)
+    plt.close(fig)
+
+
+@task(name="plot")
+def plot(repos: list[str]) -> list[str]:
+    """Task 6: write the dimension profile, monthly trends, and relationship PNGs to plots/."""
+    with duckdb.connect(str(DB_PATH)) as con:
+        ranking = con.execute("SELECT * FROM health_ranking ORDER BY rank").df()
+        inputs = con.execute("SELECT * FROM mart_health_inputs").df().set_index("repo")
+        monthly = con.execute("SELECT * FROM mart_repo_monthly ORDER BY repo, month").df()
+    model = _load_health_model(list(inputs.columns))
+    colors = dict(zip(repos, PALETTE))
+    order = list(ranking.repo)
+    labels = {r.repo: f"#{r.rank} {_short(r.repo)} ({r.score:.1f})" for r in ranking.itertuples()}
+
+    PLOT_DIR.mkdir(exist_ok=True)
+    _style()
+    paths = [PLOT_DIR / f for f in ("1_dimension_profile.png", "2_monthly_trends.png",
+                                    "3_review_vs_merge.png")]
+    _plot_profile(ranking, inputs, model, colors, labels, paths[0])
+    _plot_trends(monthly, order, colors, labels, paths[1])
+    _plot_relationship(monthly, order, colors, labels, paths[2])
+    for p in paths:
+        get_run_logger().info(f"Wrote {p}")
+    return [str(p) for p in paths]
+
+
 # One pool for all tasks, so at most 8 GitHub requests are in flight at once
 @flow(name="nem2p-package-health", task_runner=ThreadPoolTaskRunner(max_workers=8))
 def package_health(repos: list[str] = REPOS) -> None:
@@ -821,6 +1088,10 @@ def package_health(repos: list[str] = REPOS) -> None:
             # Task 5: Model and rank
             with log_to_file("5_model.log"):
                 model_health()
+
+            # Task 6: Plot
+            with log_to_file("6_plot.log"):
+                plot(repos)
 
             logger.info("Run complete")
         finally:
