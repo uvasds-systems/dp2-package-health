@@ -1,7 +1,7 @@
 {
     "_meta": {
         "hash": {
-            "sha256": "8452f74ba84d070d55d2ad4210a2ab5f8ec37c89d00ba889c682d93f45d80e70"
+            "sha256": "c4e4e0a7fba92f9355d2744471b0153115a51245d4c15db50714c82f1b486930"
         },
         "pipfile-spec": 6,
         "requires": {
@@ -928,6 +928,14 @@
             ],
             "markers": "python_version >= '3.10'",
             "version": "==2026.9.0"
+        },
+        "graphql-core": {
+            "hashes": [
+                "sha256:b0eb04f2c31556b2310a77c8fb53c74e8b56570f8fea594d89c6ef7827dbb497",
+                "sha256:bb81dd266d4ab7b591bd976f1b23639d97776cb9ac1a896b4a93c271e11ed618"
+            ],
+            "markers": "python_version >= '3.7' and python_version < '4'",
+            "version": "==3.2.13"
         },
         "graphviz": {
             "hashes": [
@@ -2069,6 +2077,23 @@
             "markers": "python_version >= '3.11' and python_version < '3.16'",
             "version": "==3.9.0"
         },
+        "prefect-dbt": {
+            "hashes": [
+                "sha256:39ead79c6b4f1724d71411728431f5fae9be250c10ba3581169a52801c3194fb",
+                "sha256:dae783c5fd97a98f6b6c16d7cc28b5205dc4d1d750594962279b45f421f88f12"
+            ],
+            "index": "pypi",
+            "markers": "python_version >= '3.10'",
+            "version": "==0.7.25"
+        },
+        "prefect-shell": {
+            "hashes": [
+                "sha256:82f780348eefe0236e0a1b6fb8d2c3cdb3697a06428012da47e06c24f716e2d2",
+                "sha256:e5971d7e984db4a08ebba85fc163d84eeba338faeb3d6868f6c841462375bb2e"
+            ],
+            "markers": "python_version >= '3.10'",
+            "version": "==0.3.7"
+        },
         "prometheus-client": {
             "hashes": [
                 "sha256:04a91bcf94e2cf74a44a1a874d651a2e853ed354b6e822f3b7487751465d5c2b",
@@ -2897,6 +2922,14 @@
             ],
             "markers": "python_version >= '3.10'",
             "version": "==3.1.0"
+        },
+        "sgqlc": {
+            "hashes": [
+                "sha256:7af53b5c1aab4602a98a36d6d32bd641e33f602b9b72468885f2505c59c536af",
+                "sha256:a09f76fb69a2760523144f8d3acbf06a1b3710f63bf87fbac142d3538b1d639b"
+            ],
+            "markers": "python_version >= '3.8' and python_version < '4'",
+            "version": "==18"
         },
         "shellingham": {
             "hashes": [

@@ -1,0 +1,80 @@
+# Task 5 health model: how much each dimension and metric matters, in plain words.
+#
+# Importance scale (converted to weights by main.py):
+#   essential = 4 | important = 3 | helpful = 2 | minor = 1 | ignore = 0
+#
+# Dimension weights are importance / sum of all dimension importances.
+# Within a dimension, metric weights are importance / sum of that dimension's
+# metric importances. Every metric comes from mart_health_inputs; `healthier`
+# says which direction is better.
+
+dimensions:
+  responsiveness:
+    importance: essential
+    why: >
+      Contributors leave when their work is ignored. Prompt review is the clearest
+      sign that maintainers are present and engaged.
+    metrics:
+      pct_reviewed_within_7d:
+        healthier: higher
+        importance: essential
+        why: Counts never-reviewed PRs as failures, so it covers every PR, not just reviewed ones.
+
+  contributor_base:
+    importance: essential
+    why: >
+      A project that depends on one or two people is fragile however active it
+      looks; a broad, returning community can outlive any single maintainer.
+    metrics:
+      top_author_share:
+        healthier: lower
+        importance: essential
+        why: Direct measure of dependence on a single person (bus-factor risk).
+      returning_contributor_share:
+        healthier: higher
+        importance: important
+        why: Contributors who come back across quarters are the pipeline for future maintainers.
+
+  backlog:
+    importance: important
+    why: >
+      A growing pile of abandoned PRs signals maintainers who are overwhelmed,
+      but some stale PRs are normal in any large project.
+    metrics:
+      pct_open_stale:
+        healthier: lower
+        importance: essential
+        why: Share of open PRs untouched for 180+ days; size-free because it is a share.
+
+  throughput:
+    importance: important
+    why: >
+      Accepting outside work shows the project is genuinely open, though a lower
+      rate can reflect high standards rather than neglect.
+    metrics:
+      merge_rate_external:
+        healthier: higher
+        importance: essential
+        why: Restricted to outside contributors, so maintainers merging their own PRs do not inflate it.
+
+  momentum:
+    importance: helpful
+    why: >
+      Direction of change matters, but a slope over ~33 monthly points is noisy,
+      so it adjusts rather than drives the ranking.
+    metrics:
+      contributor_trend_pct:
+        healthier: higher
+        importance: essential
+        why: Growth in monthly active PR authors, relative to each repo's own average.
+
+  release_cadence:
+    importance: helpful
+    why: >
+      Regular releases show care for downstream users, but cadence reflects
+      release policy as much as community health.
+    metrics:
+      release_interval_cv:
+        healthier: lower
+        importance: essential
+        why: Regularity of release spacing; a count would reward patch-heavy release processes.

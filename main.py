@@ -11,6 +11,7 @@ import duckdb
 import httpx
 import numpy as np
 import pandas as pd
+import yaml
 from prefect import flow, task, get_run_logger, unmapped
 from prefect.futures import as_completed
 from prefect.task_runners import ThreadPoolTaskRunner
@@ -30,6 +31,7 @@ DB_PATH = Path("packages.duckdb")
 LOG_DIR = Path("logs")
 DBT_DIR = Path(__file__).parent  # dbt_project.yml and profiles.yml live at the repo root
 ODOMETER = Path("odometer.txt")
+HEALTH_MODEL = Path(__file__).parent / "health_model.yml"
 PER_PAGE = 100
 RATE_LIMIT_FLOOR = 50  # pause before the hourly budget reaches zero
 
@@ -679,6 +681,111 @@ def validate(repos: list[str]) -> None:
     _report("RESULT: PASS", "All completeness checks passed (sections 1-3).")
 
 
+# Plain-language importance levels in health_model.yml -> numeric weights
+IMPORTANCE = {"essential": 4, "important": 3, "helpful": 2, "minor": 1, "ignore": 0}
+
+
+def _load_health_model(columns: list[str]) -> pd.DataFrame:
+    """Read health_model.yml into one row per metric with its final weight.
+
+    A metric's weight = dimension weight x its weight within the dimension,
+    so all weights sum to 1. Raises ValueError on unknown words or metrics.
+    """
+    spec = yaml.safe_load(HEALTH_MODEL.read_text())["dimensions"]
+    rows = []
+    for dim, d in spec.items():
+        for metric, m in d["metrics"].items():
+            if metric not in columns:
+                raise ValueError(f"{metric} ({dim}) is not a column of mart_health_inputs")
+            if m["healthier"] not in ("higher", "lower"):
+                raise ValueError(f"{metric}: healthier must be 'higher' or 'lower'")
+            for level in (d["importance"], m["importance"]):
+                if level not in IMPORTANCE:
+                    raise ValueError(f"{dim}/{metric}: unknown importance '{level}'")
+            rows.append({"dimension": dim, "dim_importance": d["importance"], "metric": metric,
+                         "importance": m["importance"], "healthier": m["healthier"]})
+    model = pd.DataFrame(rows)
+    dim_level = model.drop_duplicates("dimension").set_index("dimension").dim_importance.map(IMPORTANCE)
+    model["dim_weight"] = model.dimension.map(dim_level / dim_level.sum())
+    level = model.importance.map(IMPORTANCE)
+    model["weight"] = model.dim_weight * level / level.groupby(model.dimension).transform("sum")
+    return model
+
+
+def _minmax(values: pd.Series, healthier: str) -> pd.Series:
+    """Scale to 0-1 with 1 = healthiest repo on this metric; ties score 0.5."""
+    span = values.max() - values.min()
+    if not span:
+        return pd.Series(0.5, index=values.index)
+    scaled = (values - values.min()) / span
+    return scaled if healthier == "higher" else 1 - scaled
+
+
+def _rank(scores: pd.DataFrame, weights: pd.Series) -> pd.Series:
+    """Composite 0-100 score per repo: weighted sum of metric scores."""
+    return (scores[weights.index] * weights).sum(axis=1) * 100
+
+
+@task(name="model_health")
+def model_health() -> pd.DataFrame:
+    """Task 5: score and rank repos from mart_health_inputs using health_model.yml.
+
+    Metrics are min-max scaled across the repos (direction-aware), combined
+    into per-dimension subscores, then into a weighted 0-100 composite.
+    The ranking is logged and written to the health_ranking table.
+    """
+    with duckdb.connect(str(DB_PATH)) as con:
+        inputs = con.execute("SELECT * FROM mart_health_inputs").df().set_index("repo")
+        model = _load_health_model(list(inputs.columns))
+
+        scores = pd.DataFrame({
+            r.metric: _minmax(inputs[r.metric], r.healthier) for r in model.itertuples()
+        })
+        weights = model.set_index("metric").weight
+        # Dimension subscore (0-100): weighted mean of its metric scores
+        subscores = pd.DataFrame({
+            dim: _rank(scores, g.set_index("metric").weight / g.weight.sum())
+            for dim, g in model.groupby("dimension", sort=False)
+        })
+        ranking = subscores.assign(score=_rank(scores, weights))
+        ranking = ranking.sort_values("score", ascending=False)
+        ranking.insert(0, "rank", range(1, len(ranking) + 1))
+        # Sensitivity check: same metrics, every metric weighted equally
+        equal = _rank(scores, pd.Series(1 / len(weights), index=weights.index))
+        ranking["equal_weight_rank"] = equal.rank(ascending=False).astype(int)
+
+        out = ranking.round(1).reset_index()
+        con.execute("CREATE OR REPLACE TABLE health_ranking AS SELECT * FROM out")
+
+    weights_table = model.assign(
+        weight=(model.weight * 100).round(1).astype(str) + "%",
+        dim_weight=(model.dim_weight * 100).round(1).astype(str) + "%",
+    )[["dimension", "dim_importance", "dim_weight", "metric", "importance", "healthier", "weight"]]
+    _report(
+        "Health model: weights (from health_model.yml)",
+        "Importance scale: " + ", ".join(f"{k} = {v}" for k, v in IMPORTANCE.items()) + "\n"
+        "Metric weight = dimension weight x share of the dimension.\n\n" + _table(weights_table),
+    )
+    raw = inputs[weights.index].T.round(3)
+    raw.columns = raw.columns.map(_short)
+    scaled = scores.T.round(2)
+    scaled.columns = scaled.columns.map(_short)
+    _report(
+        "Health model: metric values and scaled scores",
+        "Raw values from mart_health_inputs:\n" + raw.to_string()
+        + "\n\nScaled 0-1 across the three repos (1 = healthiest on that metric):\n"
+        + scaled.to_string(),
+    )
+    shown = out.assign(repo=out.repo.map(_short))
+    _report(
+        "HEALTH RANKING (healthiest first; scores 0-100)",
+        "Dimension columns are subscores; 'score' is the weighted composite.\n"
+        "'equal_weight_rank' is the rank if every metric were weighted equally.\n"
+        "Written to table health_ranking.\n\n" + _table(shown),
+    )
+    return out
+
+
 # One pool for all tasks, so at most 8 GitHub requests are in flight at once
 @flow(name="nem2p-package-health", task_runner=ThreadPoolTaskRunner(max_workers=8))
 def package_health(repos: list[str] = REPOS) -> None:
@@ -710,6 +817,10 @@ def package_health(repos: list[str] = REPOS) -> None:
             # Task 4: Validate
             with log_to_file("4_validate.log"):
                 validate(repos)
+
+            # Task 5: Model and rank
+            with log_to_file("5_model.log"):
+                model_health()
 
             logger.info("Run complete")
         finally:
