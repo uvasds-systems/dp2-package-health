@@ -4,17 +4,18 @@ verify_ssl = true
 name = "pypi"
 
 [packages]
-dbt-core = "*"
-dbt-duckdb = "*"
+dbt-core = "==1.12.6"
+dbt-duckdb = "==1.11.0"
 prefect = "==3.9.0"
-httpx = "*"
-pandas = "*"
-numpy = "*"
-matplotlib = "*"
-seaborn = "*"
-requests = "*"
-duckdb = "*"
-prefect-dbt = "*"
+httpx = "==0.28.1"
+pandas = "==3.1.0"
+numpy = "==2.5.4"
+matplotlib = "==3.11.2"
+seaborn = "==0.13.2"
+requests = "==2.34.2"
+duckdb = "==2.0.0"
+prefect-dbt = "==0.7.25"
+boto3 = "==1.43.118"
 
 [dev-packages]
 

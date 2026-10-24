@@ -1,7 +1,7 @@
 {
     "_meta": {
         "hash": {
-            "sha256": "c4e4e0a7fba92f9355d2744471b0153115a51245d4c15db50714c82f1b486930"
+            "sha256": "40a3d07478df59eb1661e3662db1a8727bcfd7deaffb68ad70f4085150db6c98"
         },
         "pipfile-spec": 6,
         "requires": {
@@ -198,6 +198,23 @@
             ],
             "markers": "python_version >= '3.10'",
             "version": "==0.23.1"
+        },
+        "boto3": {
+            "hashes": [
+                "sha256:ab8f3d2c622ef039338b4f228d97ea55f1abd573d84bb9b9a5ee8cb6780c0ccd",
+                "sha256:c0620f799e0f0c222ba42c337b65cdbcd3da38a3121187f634d8926cbbb28a9c"
+            ],
+            "index": "pypi",
+            "markers": "python_version >= '3.10'",
+            "version": "==1.43.118"
+        },
+        "botocore": {
+            "hashes": [
+                "sha256:7f3f9d88cc9e847587690f82a42e3c3c292c3026c92c1e60d68a9310018e003f",
+                "sha256:a45d7ae570674161e4a3542d8c68633bf7503f92d1de781ef7361b79488eda6f"
+            ],
+            "markers": "python_version >= '3.10'",
+            "version": "==1.43.118"
         },
         "burner-redis": {
             "hashes": [
@@ -1124,11 +1141,11 @@
         },
         "importlib-metadata": {
             "hashes": [
-                "sha256:91f91d04082e49e99df91762a6571ad65a56dabf876b860e668ffa107eaf1a98",
-                "sha256:f67190d5118594547064b8eb474d67df935a3fa6a2e601917bb5f107a95b50d3"
+                "sha256:82b04047fa09792c1a8cfeddfe08bec79e4b13c29c8469b0d3949860f61017e8",
+                "sha256:cf45ce66a929c64e994185a809c04840d0501db17e663810d993d0f4829265c7"
             ],
             "markers": "python_version >= '3.11'",
-            "version": "==10.0.0"
+            "version": "==10.1.0"
         },
         "isodate": {
             "hashes": [
@@ -1153,6 +1170,14 @@
             ],
             "markers": "python_version >= '3.0'",
             "version": "==0.4.0"
+        },
+        "jmespath": {
+            "hashes": [
+                "sha256:472c87d80f36026ae83c6ddd0f1d05d4e510134ed462851fd5f754c8c3cbb88d",
+                "sha256:a5663118de4908c91729bea0acadca56526eb2698e83de10cd116ae0f4e97c64"
+            ],
+            "markers": "python_version >= '3.9'",
+            "version": "==1.1.0"
         },
         "jsonpatch": {
             "hashes": [
@@ -2905,6 +2930,14 @@
             ],
             "markers": "python_version >= '3.9'",
             "version": "==0.19.1"
+        },
+        "s3transfer": {
+            "hashes": [
+                "sha256:24eb7535804306355e31c952a90022bf5b2f9d760f9a11062c7493a217c08553",
+                "sha256:8326acc3d056d7f7b8a37110c7d2aea41f67e83f6ae79cd3b5fbcca34c726406"
+            ],
+            "markers": "python_version >= '3.10'",
+            "version": "==0.19.3"
         },
         "seaborn": {
             "hashes": [
