@@ -4,6 +4,7 @@ CLAUDE.md
 logs/
 data/
 odometer.txt
+*.db
 *.duckdb
 *.duckdb.wal
 target/
