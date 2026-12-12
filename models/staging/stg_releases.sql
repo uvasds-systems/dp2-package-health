@@ -1,14 +1,15 @@
 with source as (
     select * from {{ source('raw', 'raw_releases') }}
-    qualify row_number() over (partition by repo, id order by fetched_at desc) = 1
 )
 
 select
     repo,
-    (payload->>'id')::bigint as release_id,
-    payload->>'tag_name' as tag_name,
-    (payload->>'published_at')::timestamptz as published_at,
-    (payload->>'prerelease')::boolean as prerelease,
+    (payload->>'databaseId')::bigint as release_id,
+    payload->>'tagName' as tag_name,
+    (payload->>'publishedAt')::timestamptz as published_at,
+    (payload->>'isPrerelease')::boolean as prerelease,
     fetched_at::timestamptz as fetched_at
 from source
-where not (payload->>'draft')::boolean
+-- drafts are unpublished; releases after the window end (var window_end, if set) are outside it
+where not (payload->>'isDraft')::boolean
+  and {{ before_end("(payload->>'publishedAt')::timestamptz") }}

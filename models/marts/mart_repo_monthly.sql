@@ -5,7 +5,8 @@ with run as (
 months as (
     select unnest(generate_series(
         {{ window_start() }}::date,
-        date_trunc('month', run_time)::date,
+        -- last month the window touches; a window_end on the 1st stops at the prior month
+        date_trunc('month', run_time - interval 1 microsecond)::date,
         interval 1 month
     ))::date as month
     from run

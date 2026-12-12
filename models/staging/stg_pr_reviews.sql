@@ -1,17 +1,20 @@
 with source as (
     select * from {{ source('raw', 'raw_pr_reviews') }}
-    qualify row_number() over (partition by repo, id order by fetched_at desc) = 1
 )
 
 select
     repo,
-    (payload->>'id')::bigint as review_id,
-    regexp_extract(payload->>'pull_request_url', '(\d+)$', 1)::bigint as pr_number,
-    payload->'user'->>'login' as reviewer_login,
-    coalesce((payload->'user'->>'type') = 'Bot' or (payload->'user'->>'login') like '%[bot]', false) as is_bot,
+    (payload->>'databaseId')::bigint as review_id,
+    -- each review node carries its PR (pullRequest { number }); no URL parsing needed
+    (payload->'pullRequest'->>'number')::bigint as pr_number,
+    -- GraphQL returns a null author for deleted accounts; REST names them 'ghost'
+    coalesce(payload->'author'->>'login', 'ghost') as reviewer_login,
+    coalesce((payload->'author'->>'__typename') = 'Bot' or (payload->'author'->>'login') like '%[bot]', false) as is_bot,
     payload->>'state' as state,
-    (payload->>'submitted_at')::timestamptz as submitted_at,
+    (payload->>'submittedAt')::timestamptz as submitted_at,
     fetched_at::timestamptz as fetched_at
 from source
--- PENDING reviews have not been submitted and carry no submitted_at
-where payload->>'state' <> 'PENDING'
+-- PENDING reviews have not been submitted and carry no submittedAt; reviews after
+-- the window end (var window_end, if set) are outside the window
+where (payload->>'state') <> 'PENDING'
+  and {{ before_end("(payload->>'submittedAt')::timestamptz") }}

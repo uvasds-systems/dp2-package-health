@@ -5,7 +5,7 @@ import textwrap
 import threading
 import time
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import boto3
@@ -26,11 +26,16 @@ from prefect.task_runners import ThreadPoolTaskRunner
 from prefect.tasks import exponential_backoff
 from prefect_dbt import PrefectDbtRunner, PrefectDbtSettings
 
-API = "https://api.github.com"
+GRAPHQL_URL = "https://api.github.com/graphql"
 REPOS = ["numpy/numpy", "networkx/networkx", "statsmodels/statsmodels"]
 # REPOS = ["networkx/networkx"]
 WINDOW_START = "2024-01-01T00:00:00Z"
 # WINDOW_START = "2026-01-01T00:00:00Z"
+# None runs the window through the present (the README default). A fixed end makes
+# runs taken at different times cover the same window: events at or after it are
+# excluded and run time becomes this instant. Set here so the GraphQL and REST
+# branches can be compared like for like. Extraction still fetches to the present.
+WINDOW_END = "2026-11-01T00:00:00Z"
 RAW_DIR = Path("data/raw")
 # Always open with plain duckdb.connect(DB_PATH): dbt runs in-process and keeps its
 # connection open, and DuckDB rejects a second connection with different settings
@@ -40,18 +45,77 @@ LOG_DIR = Path("logs")
 DBT_DIR = Path(__file__).parent  # dbt_project.yml and profiles.yml live at the repo root
 ODOMETER = Path("odometer.txt")
 HEALTH_MODEL = Path(__file__).parent / "health_model.yml"
-PER_PAGE = 100
+# Nodes per GraphQL page (max 100). PR pages are smaller because each PR also
+# carries its first NESTED_REVIEWS reviews; PRs with more get follow-up pages.
+PAGE_SIZE = {"commits": 100, "pulls": 50, "reviews": 100, "releases": 100}
+NESTED_REVIEWS = 50
 S3_BUCKET = "uvasds-systems"
-S3_PREFIX = "ds3022/dp2/nem2p/"
-RATE_LIMIT_FLOOR = 50  # pause before the hourly budget reaches zero
+S3_PREFIX = "ds3022/dp2/nem2p/graphql/"
+RATE_LIMIT_FLOOR = 50  # pause before the hourly point budget reaches zero
+# Commits are fetched from this far before the watermark: history(since:) filters on
+# commit date, and branch commits keep their own date when merged later.
+# shortcut: branches merged more than 30 days after their commits are still missed; lengthen if that matters
+COMMIT_LOOKBACK = timedelta(days=30)
 
-# Landing folder -> (raw table, natural key, key type, updated_at source) for Task 2
+# Endpoint -> (raw table, natural key, key type, updated_at source) for Task 2.
+# Each expression reads one GraphQL node, `rec`.
 RAW_TABLES = {
-    "commits": ("raw_commits", "rec->>'sha'", "VARCHAR", "rec->'commit'->'committer'->>'date'"),
-    "pulls": ("raw_pull_requests", "rec->>'number'", "BIGINT", "rec->>'updated_at'"),
-    "reviews": ("raw_pr_reviews", "rec->>'id'", "BIGINT", "rec->>'submitted_at'"),
-    "releases": ("raw_releases", "rec->>'id'", "BIGINT", "rec->>'updated_at'"),
+    "commits": ("raw_commits", "rec->>'oid'", "VARCHAR", "rec->>'committedDate'"),
+    "pulls": ("raw_pull_requests", "rec->>'number'", "BIGINT", "rec->>'updatedAt'"),
+    "reviews": ("raw_pr_reviews", "rec->>'databaseId'", "BIGINT", "rec->>'submittedAt'"),
+    "releases": ("raw_releases", "rec->>'databaseId'", "BIGINT", "rec->>'updatedAt'"),
 }
+
+# Endpoint -> [(landing folder, SQL yielding repo, fetched_at, filename, rec)].
+# {files} is replaced with a read_json over that folder's pages. Reviews come
+# from two places: page 1 nested in each PR (kept only for PRs created in the
+# window, as REST fetched them) and follow-up pages for PRs with more reviews.
+# PR records drop the nested reviews, which live in raw_pr_reviews instead.
+_PR_NODES = """SELECT repo, fetched_at, filename,
+                   unnest((data->'repository'->'pullRequests'->'nodes')::JSON[]) AS pr
+               FROM {files}"""
+LANDED = {
+    "commits": [("commits", """
+        SELECT repo, fetched_at, filename,
+               unnest((data->'repository'->'defaultBranchRef'->'target'->'history'->'nodes')::JSON[]) AS rec
+        FROM {files}""")],
+    "pulls": [("pulls", f"""
+        SELECT repo, fetched_at, filename, json_merge_patch(pr, '{{"reviews": null}}') AS rec
+        FROM ({_PR_NODES})""")],
+    "reviews": [
+        ("pulls", f"""
+        SELECT repo, fetched_at, filename, unnest((pr->'reviews'->'nodes')::JSON[]) AS rec
+        FROM ({_PR_NODES}) WHERE (pr->>'createdAt') >= '{WINDOW_START}'"""),
+        ("reviews", """
+        SELECT repo, fetched_at, filename,
+               unnest((data->'repository'->'pullRequest'->'reviews'->'nodes')::JSON[]) AS rec
+        FROM {files}"""),
+    ],
+    "releases": [("releases", """
+        SELECT repo, fetched_at, filename,
+               unnest((data->'repository'->'releases'->'nodes')::JSON[]) AS rec
+        FROM {files}""")],
+}
+
+
+def _landed_records(endpoint: str) -> str | None:
+    """SQL for one row per landed record: repo, id, updated_at, fetched_at, filename, rec.
+
+    Shared by Task 2 (load) and Task 4 (completeness). None if nothing is landed.
+    """
+    _, id_expr, id_type, updated_expr = RAW_TABLES[endpoint]
+    parts = []
+    for folder, sql in LANDED[endpoint]:
+        if any(RAW_DIR.glob(f"*/{folder}/*.json")):
+            files = (f"read_json('{RAW_DIR / '*' / folder / '*.json'}', filename = true, "
+                     "columns = {repo: 'VARCHAR', fetched_at: 'TIMESTAMP', data: 'JSON'})")
+            parts.append(sql.replace("{files}", files))
+    if not parts:
+        return None
+    return f"""
+        SELECT repo, ({id_expr})::{id_type} AS id, ({updated_expr})::TIMESTAMP AS updated_at,
+               fetched_at, filename, rec
+        FROM ({" UNION ALL ".join(parts)})"""
 
 
 @contextmanager
@@ -78,19 +142,23 @@ def log_to_file(filename: str):
 
 
 class Odometer:
-    """Thread-safe count of GitHub API requests made during one flow run."""
+    """Thread-safe count of GitHub GraphQL requests and points spent in one flow run."""
 
     def __init__(self):
         self._lock = threading.Lock()
-        self.count = 0
+        self.count = self.points = 0
 
     def tick(self) -> None:
         with self._lock:
             self.count += 1
 
+    def add_points(self, cost: int) -> None:
+        with self._lock:
+            self.points += cost
+
     def reset(self) -> None:
         with self._lock:
-            self.count = 0
+            self.count = self.points = 0
 
 
 odometer = Odometer()
@@ -99,15 +167,99 @@ odometer = Odometer()
 class TransientHTTPError(Exception):
     """A GitHub error worth retrying (rate limit, 5xx, network, bad body)."""
 
+
+class GraphQLError(Exception):
+    """A GraphQL error that retrying will not fix (bad query, missing repo, permissions)."""
+
+
+# Fields kept for each review, shared by the nested (in pulls) and follow-up queries
+_REVIEW_FIELDS = """
+            id databaseId state submittedAt createdAt authorAssociation url
+            author { login __typename }
+            pullRequest { number }
+"""
+
+# One query per landing folder. Every query takes $owner, $name, $first and $cursor
+# and asks for rateLimit so each response reports its cost and the remaining budget.
+QUERIES = {
+    "commits": """
+query($owner: String!, $name: String!, $since: GitTimestamp!, $first: Int!, $cursor: String) {
+  rateLimit { cost remaining resetAt }
+  repository(owner: $owner, name: $name) {
+    defaultBranchRef { target { ... on Commit {
+      history(since: $since, first: $first, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          oid url messageHeadline authoredDate committedDate
+          parents { totalCount }
+          author { name email date user { login } }
+          committer { name email date user { login } }
+        }
+      }
+    } } }
+  }
+}""",
+    "pulls": """
+query($owner: String!, $name: String!, $reviews: Int!, $first: Int!, $cursor: String) {
+  rateLimit { cost remaining resetAt }
+  repository(owner: $owner, name: $name) {
+    pullRequests(first: $first, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        id databaseId number title url state isDraft authorAssociation
+        createdAt updatedAt closedAt mergedAt
+        author { login __typename }
+        reviews(first: $reviews) {
+          totalCount
+          pageInfo { hasNextPage endCursor }
+          nodes { %s }
+        }
+      }
+    }
+  }
+}""" % _REVIEW_FIELDS,
+    "reviews": """
+query($owner: String!, $name: String!, $number: Int!, $first: Int!, $cursor: String) {
+  rateLimit { cost remaining resetAt }
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviews(first: $first, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { %s }
+      }
+    }
+  }
+}""" % _REVIEW_FIELDS,
+    "releases": """
+query($owner: String!, $name: String!, $first: Int!, $cursor: String) {
+  rateLimit { cost remaining resetAt }
+  repository(owner: $owner, name: $name) {
+    releases(first: $first, after: $cursor, orderBy: {field: CREATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        id databaseId name tagName url isDraft isPrerelease
+        createdAt publishedAt updatedAt
+        author { login __typename }
+      }
+    }
+  }
+}""",
+}
+
+# Where each query's paginated connection sits inside the response's `data`
+CONNECTIONS = {
+    "commits": lambda d: d["repository"]["defaultBranchRef"]["target"]["history"],
+    "pulls": lambda d: d["repository"]["pullRequests"],
+    "reviews": lambda d: d["repository"]["pullRequest"]["reviews"],
+    "releases": lambda d: d["repository"]["releases"],
+}
+
+
 def _headers() -> dict:
     token = os.environ.get("GH_PAT")
     if not token:
         raise RuntimeError("GH_PAT is not set")
-    return {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
+    return {"Authorization": f"Bearer {token}"}
 
 
 def _seconds_until_reset(resp: httpx.Response) -> int:
@@ -138,24 +290,27 @@ def _write_page(path: Path, payload: dict) -> None:
 
 
 @task(
-    name="fetch_page",
+    name="post_graphql",
     retries=5,
     retry_delay_seconds=exponential_backoff(backoff_factor=10),
     retry_jitter_factor=0.5,
     retry_condition_fn=_is_transient,
 )
-def fetch_page(url: str) -> tuple[list, str | None]:
-    """GET one page; return (body, next-page URL). Sleeps on rate limits."""
+def post_graphql(endpoint: str, variables: dict) -> dict:
+    """POST one GraphQL query; return the response's `data`. Sleeps on rate limits."""
     logger = get_run_logger()
     odometer.tick()  # every attempt counts against the quota, including retries
+    where = f"{endpoint} {variables}"
     try:
-        resp = httpx.get(url, headers=_headers(), timeout=30)
+        resp = httpx.post(
+            GRAPHQL_URL, headers=_headers(), timeout=60,
+            json={"query": QUERIES[endpoint], "variables": variables},
+        )
     except httpx.TransportError as e:
-        raise TransientHTTPError(f"Network error for {url}: {e}") from e
+        raise TransientHTTPError(f"Network error for {where}: {e}") from e
 
-    # Rate limits: honor Retry-After; wait for reset if the primary limit is
-    # exhausted; otherwise a secondary limit without Retry-After waits 60s.
-    # Any other 403 (e.g. permissions) falls through to raise_for_status.
+    # Secondary limits arrive as 403/429: honor Retry-After, else wait for the
+    # reset if the budget is spent, else wait 60s. Other 403s are not retried.
     if resp.status_code in (403, 429):
         if "Retry-After" in resp.headers:
             wait = int(resp.headers["Retry-After"])
@@ -166,24 +321,41 @@ def fetch_page(url: str) -> tuple[list, str | None]:
         else:
             wait = None
         if wait is not None:
-            logger.warning(f"Rate limited ({resp.status_code}) on {url}; sleeping {wait}s")
+            logger.warning(f"Rate limited ({resp.status_code}) on {where}; sleeping {wait}s")
             time.sleep(wait)
-            raise TransientHTTPError(f"Rate limited on {url}")
-    if resp.status_code >= 500:
-        raise TransientHTTPError(f"{resp.status_code} from {url}")
-    resp.raise_for_status()  # remaining 4xx are not retried
-
-    remaining = int(resp.headers.get("X-RateLimit-Remaining", RATE_LIMIT_FLOOR + 1))
-    if remaining <= RATE_LIMIT_FLOOR:
-        wait = _seconds_until_reset(resp)
-        logger.warning(f"{remaining} requests left; sleeping {wait}s until reset")
-        time.sleep(wait)
+            raise TransientHTTPError(f"Rate limited on {where}")
+    if resp.status_code >= 500:  # GraphQL also reports query timeouts as 502
+        raise TransientHTTPError(f"{resp.status_code} from {where}")
+    resp.raise_for_status()  # remaining 4xx (e.g. 401 bad token) are not retried
 
     try:
-        data = resp.json()
+        body = resp.json()
     except ValueError as e:
-        raise TransientHTTPError(f"Unparseable body from {url}") from e
-    return data, resp.links.get("next", {}).get("url")
+        raise TransientHTTPError(f"Unparseable body from {where}") from e
+
+    # GraphQL errors come back with HTTP 200 in an `errors` array
+    errors = body.get("errors") or []
+    if any(e.get("type") == "RATE_LIMITED" for e in errors):
+        wait = _seconds_until_reset(resp)
+        logger.warning(f"Point budget exhausted on {where}; sleeping {wait}s")
+        time.sleep(wait)
+        raise TransientHTTPError(f"Rate limited on {where}")
+    if errors:
+        message = "; ".join(e.get("message", "") for e in errors)
+        # Untyped errors with no data are server-side failures such as timeouts
+        if body.get("data") is None and not any(e.get("type") for e in errors):
+            raise TransientHTTPError(f"GraphQL server error for {where}: {message}")
+        raise GraphQLError(f"GraphQL error for {where}: {message}")
+
+    data = body["data"]
+    rate = data["rateLimit"]
+    odometer.add_points(rate["cost"])
+    if rate["remaining"] <= RATE_LIMIT_FLOOR:
+        reset = datetime.fromisoformat(rate["resetAt"])
+        wait = int(max((reset - datetime.now(timezone.utc)).total_seconds(), 0)) + 5
+        logger.warning(f"{rate['remaining']} points left; sleeping {wait}s until reset")
+        time.sleep(wait)
+    return data
 
 
 @task(name="prepare_raw_dir")
@@ -221,7 +393,7 @@ def prepare_raw_dir(repos: list[str]) -> tuple[str, dict]:
 
 
 def get_since(repo: str, endpoint: str) -> str:
-    """Return the _load_state watermark for repo/endpoint, or WINDOW_START."""
+    """Return the _load_state watermark for repo/endpoint (less COMMIT_LOOKBACK for commits), or WINDOW_START."""
     if not DB_PATH.exists():
         return WINDOW_START
     with duckdb.connect(str(DB_PATH)) as con:
@@ -232,105 +404,125 @@ def get_since(repo: str, endpoint: str) -> str:
             ).fetchone()
         except duckdb.CatalogException:  # _load_state not created yet
             row = None
-    return row[0].strftime("%Y-%m-%dT%H:%M:%SZ") if row and row[0] else WINDOW_START
+    if not (row and row[0]):
+        return WINDOW_START
+    since = row[0] - COMMIT_LOOKBACK if endpoint == "commits" else row[0]
+    return since.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _land_pages(repo: str, endpoint: str, url: str, batch: str, prefix: str = "page",
-                stop=None, meta: dict | None = None) -> tuple[list, int, int]:
-    """Fetch every page from url into data/raw/<owner>__<repo>/<endpoint>/<batch>_*.json.
+def _land_pages(repo: str, endpoint: str, variables: dict, batch: str, prefix: str = "page",
+                page: int = 1, stop=None, meta: dict | None = None) -> tuple[list, int, int]:
+    """Land every page of a GraphQL connection as data/raw/<owner>__<repo>/<endpoint>/<batch>_<prefix>_NNNN.json.
 
-    Pages already on disk are read back instead of fetched. If stop(data) is
-    true for a page, pagination ends after it. Returns (records, pages, skipped).
+    variables may set a starting "cursor". A page already on disk is read back
+    instead of fetched, and its saved next_cursor continues pagination, so a
+    resumed run re-requests nothing it already landed. If stop(nodes) is true
+    for a page, pagination ends after it. Returns (nodes, pages, skipped).
     """
     owner, name = repo.split("/")
     out_dir = RAW_DIR / f"{owner}__{name}" / endpoint
     out_dir.mkdir(parents=True, exist_ok=True)
+    variables = {"owner": owner, "name": name, "first": PAGE_SIZE[endpoint], "cursor": None, **variables}
 
-    records, page, skipped = [], 1, 0
-    while url:
+    nodes, first_page, skipped = [], page, 0
+    while True:
         path = out_dir / f"{batch}_{prefix}_{page:04d}.json"
         landed = _read_page(path)
         if landed:
-            data, next_url = landed["data"], landed["next_url"]
+            data, next_cursor = landed["data"], landed["next_cursor"]
             skipped += 1
         else:
-            data, next_url = fetch_page(url)
+            data = post_graphql(endpoint, variables)
+            info = CONNECTIONS[endpoint](data)["pageInfo"]
+            next_cursor = info["endCursor"] if info["hasNextPage"] else None
             _write_page(path, {
                 "repo": repo,
                 "endpoint": endpoint,
                 **(meta or {}),
-                "url": url,
+                "url": GRAPHQL_URL,
+                "query": QUERIES[endpoint],
+                "variables": variables,
                 "page": page,
                 "fetched_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "next_url": next_url,
+                "next_cursor": next_cursor,
                 "data": data,
             })
-        records.extend(data)
-        url = None if stop and stop(data) else next_url
+        page_nodes = CONNECTIONS[endpoint](data)["nodes"]
+        nodes.extend(page_nodes)
         page += 1
-    return records, page - 1, skipped
+        if not next_cursor or (stop and stop(page_nodes)):
+            return nodes, page - first_page, skipped
+        variables = {**variables, "cursor": next_cursor}
 
 
 @task(name="extract_commits", task_run_name="commits-{repo}")
 def extract_commits(repo: str, since: str, batch: str) -> int:
-    """Land every page of commits since the watermark; return the record count."""
-    url = f"{API}/repos/{repo}/commits?since={since}&per_page={PER_PAGE}"
-    records, pages, skipped = _land_pages(repo, "commits", url, batch)
+    """Land every page of default-branch commits since the watermark; return the record count."""
+    records, pages, skipped = _land_pages(repo, "commits", {"since": since}, batch)
     get_run_logger().info(f"{repo} commits: {len(records)} records, {pages} pages ({skipped} already on disk)")
     return len(records)
 
 
 @task(name="extract_pulls", task_run_name="pulls-{repo}")
-def extract_pulls(repo: str, since: str, batch: str) -> list[int]:
-    """Land PR pages back to the watermark; return PR numbers that need reviews.
+def extract_pulls(repo: str, since: str, batch: str) -> dict:
+    """Land PR pages (with each PR's first reviews nested) back to the watermark.
 
-    The endpoint has no date filter, so sort by updated desc and stop after
-    the first page whose oldest PR was last updated before `since`.
+    The connection has no date filter, so order by UPDATED_AT desc and stop
+    after the first page whose oldest PR was last updated before `since`.
+    Returns the nested review count and the (number, cursor) of each in-window
+    PR whose reviews did not fit on the nested page.
     """
-    url = f"{API}/repos/{repo}/pulls?state=all&sort=updated&direction=desc&per_page={PER_PAGE}"
     records, pages, skipped = _land_pages(
-        repo, "pulls", url, batch, stop=lambda data: not data or data[-1]["updated_at"] < since
+        repo, "pulls", {"reviews": NESTED_REVIEWS}, batch,
+        stop=lambda nodes: not nodes or nodes[-1]["updatedAt"] < since,
     )
     # Reviews are needed for PRs created in the window and touched since the watermark
-    numbers = [
-        pr["number"] for pr in records
-        if pr["created_at"] >= WINDOW_START and pr["updated_at"] >= since
+    in_window = [pr for pr in records if pr["createdAt"] >= WINDOW_START and pr["updatedAt"] >= since]
+    followups = [
+        (pr["number"], pr["reviews"]["pageInfo"]["endCursor"])
+        for pr in in_window if pr["reviews"]["pageInfo"]["hasNextPage"]
     ]
+    nested = sum(len(pr["reviews"]["nodes"]) for pr in in_window)
     get_run_logger().info(
         f"{repo} pulls: {len(records)} records, {pages} pages ({skipped} already on disk); "
-        f"{len(numbers)} PRs need reviews"
+        f"{len(in_window)} PRs need reviews, {nested} reviews nested, "
+        f"{len(followups)} PRs need more review pages"
     )
-    return numbers
+    return {"prs": len(in_window), "nested_reviews": nested, "followups": followups}
 
 
 @task(name="extract_pr_reviews", task_run_name="reviews-{repo}-pr{number}")
-def extract_pr_reviews(repo: str, number: int, batch: str) -> tuple[int, int, int]:
-    """Land one PR's reviews as reviews/<batch>_pr_<number>_0001.json, etc."""
-    url = f"{API}/repos/{repo}/pulls/{number}/reviews?per_page={PER_PAGE}"
+def extract_pr_reviews(repo: str, number: int, cursor: str, batch: str) -> tuple[int, int, int]:
+    """Land the reviews of one PR that follow its nested first page.
+
+    Files are reviews/<batch>_pr_<number>_0002.json onward; page 1 is nested in the pulls page.
+    """
     records, pages, skipped = _land_pages(
-        repo, "reviews", url, batch, prefix=f"pr_{number}", meta={"pr_number": number}
+        repo, "reviews", {"number": number, "cursor": cursor}, batch,
+        prefix=f"pr_{number}", page=2, meta={"pr_number": number},
     )
     get_run_logger().info(
-        f"{repo} PR #{number}: {len(records)} reviews, {pages} pages ({skipped} already on disk)"
+        f"{repo} PR #{number}: {len(records)} more reviews, {pages} pages ({skipped} already on disk)"
     )
     return len(records), pages, skipped
 
 
 @task(name="extract_reviews", task_run_name="reviews-{repo}")
-def extract_reviews(repo: str, numbers: list[int], batch: str) -> int:
-    """Map extract_pr_reviews over the PRs (on the flow's shared thread pool)."""
+def extract_reviews(repo: str, pulls: dict, batch: str) -> int:
+    """Page the reviews that did not fit inline; return all reviews (nested + follow-up)."""
     logger = get_run_logger()
-    logger.info(f"{repo} reviews: fetching for {len(numbers)} PRs")
-    futures = extract_pr_reviews.map(unmapped(repo), numbers, unmapped(batch))
-    total = pages = skipped = 0
-    for i, future in enumerate(as_completed(futures), 1):
+    followups = pulls["followups"]
+    futures = extract_pr_reviews.map(
+        unmapped(repo), [n for n, _ in followups], [c for _, c in followups], unmapped(batch)
+    )
+    extra = pages = skipped = 0
+    for future in as_completed(futures):
         n_records, n_pages, n_skipped = future.result()
-        total, pages, skipped = total + n_records, pages + n_pages, skipped + n_skipped
-        if i % 500 == 0:
-            logger.info(f"{repo} reviews: {i}/{len(numbers)} PRs done")
+        extra, pages, skipped = extra + n_records, pages + n_pages, skipped + n_skipped
+    total = pulls["nested_reviews"] + extra
     logger.info(
-        f"{repo} reviews: {total} records across {len(numbers)} PRs, "
-        f"{pages} pages ({skipped} already on disk)"
+        f"{repo} reviews: {total} records across {pulls['prs']} PRs "
+        f"({pulls['nested_reviews']} nested, {extra} from {pages} follow-up pages, {skipped} already on disk)"
     )
     return total
 
@@ -338,8 +530,7 @@ def extract_reviews(repo: str, numbers: list[int], batch: str) -> int:
 @task(name="extract_releases", task_run_name="releases-{repo}")
 def extract_releases(repo: str, batch: str) -> int:
     """Land every page of releases (small enough to fetch in full)."""
-    url = f"{API}/repos/{repo}/releases?per_page={PER_PAGE}"
-    records, pages, skipped = _land_pages(repo, "releases", url, batch)
+    records, pages, skipped = _land_pages(repo, "releases", {}, batch)
     get_run_logger().info(f"{repo} releases: {len(records)} records, {pages} pages ({skipped} already on disk)")
     return len(records)
 
@@ -355,9 +546,10 @@ def _table_counts(con) -> dict[str, int]:
 def load_raw() -> dict[str, int]:
     """Upsert every landed page into the raw_* tables; return row counts per table.
 
-    Each page's data array is unnested to one row per record, deduplicated on
-    (repo, id) keeping the newest fetch, and upserted with INSERT OR REPLACE.
-    _load_state and the _LOADED marker are written only after all tables load.
+    Each page's GraphQL connection is unnested to one row per node (see
+    LANDED), deduplicated on (repo, id) keeping the newest fetch, and upserted
+    with INSERT OR REPLACE. All tables load in one transaction; _load_state and
+    the _LOADED marker are written only after every table has loaded.
     """
     logger = get_run_logger()
     with duckdb.connect(str(DB_PATH)) as con:
@@ -376,21 +568,17 @@ def load_raw() -> dict[str, int]:
 
         con.begin()
         try:
-            for endpoint, (table, id_expr, id_type, updated_expr) in RAW_TABLES.items():
-                pattern = RAW_DIR / "*" / endpoint / "*.json"
-                if not list(RAW_DIR.glob(f"*/{endpoint}/*.json")):
+            for endpoint, (table, *_) in RAW_TABLES.items():
+                landed = _landed_records(endpoint)
+                if landed is None:
                     logger.info(f"{table}: no landed files")
                     continue
+                # Ties on fetched_at (same second) go to the later file
                 n = con.execute(f"""
                     INSERT OR REPLACE INTO {table}
-                    SELECT repo, ({id_expr})::{id_type} AS id, ({updated_expr})::TIMESTAMP,
-                           fetched_at, filename, rec
-                    FROM (
-                        SELECT repo, fetched_at, filename, unnest(data) AS rec
-                        FROM read_json('{pattern}', filename = true,
-                            columns = {{repo: 'VARCHAR', fetched_at: 'TIMESTAMP', data: 'JSON[]'}})
-                    )
-                    QUALIFY row_number() OVER (PARTITION BY repo, id ORDER BY fetched_at DESC) = 1
+                    SELECT repo, id, updated_at, fetched_at, filename, rec FROM ({landed})
+                    QUALIFY row_number() OVER (
+                        PARTITION BY repo, id ORDER BY fetched_at DESC, filename DESC) = 1
                 """).fetchone()[0]
                 logger.info(f"{table}: upserted {n} records from landed files")
 
@@ -422,15 +610,24 @@ def dbt_build():
             profiles_dir=str(DBT_DIR),
         )
     )
-    return runner.invoke(["build"])
+    # The window comes from main.py so Python and dbt always agree on it
+    window = json.dumps({"window_start": WINDOW_START, "window_end": WINDOW_END})
+    return runner.invoke(["build", "--vars", window])
+
+
+def _after_end(ts_expr: str) -> str:
+    """SQL true when a raw timestamp falls at or after WINDOW_END (never, if unset)."""
+    return f"({ts_expr})::TIMESTAMPTZ >= '{WINDOW_END}'::TIMESTAMPTZ" if WINDOW_END else "false"
 
 
 # Raw table -> (staging model, rows staging drops by design) for Task 4
 STAGING = {
-    "raw_commits": ("stg_commits", None),
-    "raw_pull_requests": ("stg_pull_requests", None),
-    "raw_pr_reviews": ("stg_pr_reviews", "payload->>'state' = 'PENDING'"),
-    "raw_releases": ("stg_releases", "(payload->>'draft')::boolean"),
+    "raw_commits": ("stg_commits", _after_end("payload->>'authoredDate'")),
+    "raw_pull_requests": ("stg_pull_requests", _after_end("payload->>'createdAt'")),
+    "raw_pr_reviews": ("stg_pr_reviews",
+                       f"(payload->>'state') = 'PENDING' OR {_after_end("payload->>'submittedAt'")}"),
+    "raw_releases": ("stg_releases",
+                     f"(payload->>'isDraft')::boolean OR {_after_end("payload->>'publishedAt'")}"),
 }
 # Outlier cutoffs (Tukey fences, per repo). Merge times span five orders of
 # magnitude, so their fence is taken on log10(hours); weekly counts use raw values.
@@ -468,17 +665,11 @@ def _check_completeness(con, repos: list[str]) -> list[str]:
 
     # 1. Every distinct (repo, id) in data/raw/ is in its raw table
     rows = []
-    for endpoint, (table, id_expr, id_type, _) in RAW_TABLES.items():
-        pattern = RAW_DIR / "*" / endpoint / "*.json"
-        rows += con.execute(f"""
-            WITH landed AS (
-                SELECT repo, ({id_expr})::{id_type} AS id
-                FROM (
-                    SELECT repo, unnest(data) AS rec
-                    FROM read_json('{pattern}',
-                        columns = {{repo: 'VARCHAR', data: 'JSON[]'}})
-                )
-            ),
+    for endpoint, (table, *_) in RAW_TABLES.items():
+        landed = _landed_records(endpoint)
+        if landed is not None:
+            rows += con.execute(f"""
+            WITH landed AS (SELECT repo, id FROM ({landed})),
             files AS (SELECT repo, count(*) AS records, count(DISTINCT id) AS distinct_ids
                       FROM landed GROUP BY repo),
             raw AS (SELECT repo, count(*) AS raw_rows FROM {table} GROUP BY repo),
@@ -488,7 +679,7 @@ def _check_completeness(con, repos: list[str]) -> list[str]:
             SELECT repo, '{endpoint}', f.records, f.distinct_ids, coalesce(r.raw_rows, 0),
                    coalesce(m.missing, 0)
             FROM files f LEFT JOIN raw r USING (repo) LEFT JOIN missing m USING (repo)
-        """).fetchall()
+            """).fetchall()
         for repo in set(repos) - {r[0] for r in rows if r[1] == endpoint}:
             failures.append(f"{repo} {endpoint}: no landed records")
     files = pd.DataFrame(rows, columns=["repo", "endpoint", "landed", "distinct", "raw rows", "missing"])
@@ -531,8 +722,9 @@ def _check_completeness(con, repos: list[str]) -> list[str]:
     stg["repo"] = stg.repo.map(_short)
     _report(
         "2. Raw tables -> staging models",
-        "raw rows - dropped must equal staging rows. Staging drops PENDING reviews and\n"
-        "draft releases by design; nothing else.\n\n" + _table(stg),
+        "raw rows - dropped must equal staging rows. Staging drops PENDING reviews,\n"
+        f"draft releases and records dated at or after the window end ({WINDOW_END or 'none'})\n"
+        "by design; nothing else.\n\n" + _table(stg),
     )
 
     # 3. Commits in every complete month of the window
@@ -559,7 +751,7 @@ def _check_completeness(con, repos: list[str]) -> list[str]:
     return failures
 
 
-def _flag_outliers(con, repos: list[str]) -> None:
+def _flag_outliers(con) -> None:
     """Log merge times and commit weeks beyond the per-repo Tukey fences.
 
     Flagged records are kept, not capped or dropped: they are real events
@@ -597,11 +789,11 @@ def _flag_outliers(con, repos: list[str]) -> None:
     )
 
     # Weekly spine over complete weeks of the window, so zero-commit weeks count
+    run_time = (f"SELECT '{WINDOW_END}'::TIMESTAMPTZ AS run_time" if WINDOW_END else
+                "SELECT max(fetched_at)::TIMESTAMPTZ AS run_time FROM ("
+                + " UNION ALL ".join(f"SELECT fetched_at FROM {t}" for t in STAGING) + ")")
     weekly = con.execute(f"""
-        WITH run AS (
-            SELECT max(fetched_at)::TIMESTAMPTZ AS run_time FROM (
-                {" UNION ALL ".join(f"SELECT fetched_at FROM {t}" for t in STAGING)})
-        ),
+        WITH run AS ({run_time}),
         spine AS (
             SELECT DISTINCT repo, unnest(generate_series(
                 date_trunc('week', '{WINDOW_START}'::TIMESTAMPTZ),
@@ -683,7 +875,7 @@ def validate(repos: list[str]) -> None:
     """
     with duckdb.connect(str(DB_PATH)) as con:
         failures = _check_completeness(con, repos)
-        _flag_outliers(con, repos)
+        _flag_outliers(con)
         _describe(con)
     if failures:
         _report("RESULT: FAIL", "\n".join(failures))
@@ -747,6 +939,10 @@ def model_health() -> pd.DataFrame:
     with duckdb.connect(str(DB_PATH)) as con:
         inputs = con.execute("SELECT * FROM mart_health_inputs").df().set_index("repo")
         model = _load_health_model(list(inputs.columns))
+        # pandas skips NaN when summing, which would silently score a missing metric as 0
+        missing = inputs[model.metric].isna()
+        if missing.any().any():
+            raise ValueError(f"mart_health_inputs has empty scored metrics:\n{missing.to_string()}")
 
         scores = pd.DataFrame({
             r.metric: _minmax(inputs[r.metric], r.healthier) for r in model.itertuples()
@@ -842,7 +1038,7 @@ def _header(fig, title: str, subtitle: str, y: float = 0.97) -> None:
 def _hours_axis(ax, axis: str = "y") -> None:
     """Log scale with ticks at familiar durations."""
     getattr(ax, f"set_{axis}scale")("log")
-    target = ax.yaxis if axis == "y" else ax.xaxis
+    target = getattr(ax, f"{axis}axis")
     target.set_major_locator(matplotlib.ticker.FixedLocator(list(HOUR_TICKS)))
     target.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: HOUR_TICKS.get(v, "")))
     target.set_minor_locator(matplotlib.ticker.NullLocator())
@@ -1084,12 +1280,12 @@ def package_health(repos: list[str] = REPOS) -> None:
                 batch = unmapped(batch_id)
                 commits = extract_commits.map(repos, [since[r]["commits"] for r in repos], batch)
                 releases = extract_releases.map(repos, batch)
-                pr_numbers = extract_pulls.map(repos, [since[r]["pulls"] for r in repos], batch)
-                reviews = extract_reviews.map(repos, pr_numbers, batch)
+                pulls = extract_pulls.map(repos, [since[r]["pulls"] for r in repos], batch)
+                reviews = extract_reviews.map(repos, pulls, batch)
                 for repo, c, p, r, rel in zip(
-                    repos, commits.result(), pr_numbers.result(), reviews.result(), releases.result()
+                    repos, commits.result(), pulls.result(), reviews.result(), releases.result()
                 ):
-                    logger.info(f"{repo}: {c} commits, {r} reviews on {len(p)} PRs, {rel} releases")
+                    logger.info(f"{repo}: {c} commits, {r} reviews on {p['prs']} PRs, {rel} releases")
 
             # Task 2: Ingest
             with log_to_file("2_ingest.log"):
@@ -1119,8 +1315,8 @@ def package_health(repos: list[str] = REPOS) -> None:
             # Record even interrupted runs, since their requests still used quota
             stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             with ODOMETER.open("a") as f:
-                f.write(f"{stamp}\t{odometer.count}\n")
-            logger.info(f"API odometer: {odometer.count} requests this run")
+                f.write(f"{stamp}\t{odometer.count}\t{odometer.points}\n")
+            logger.info(f"API odometer: {odometer.count} requests, {odometer.points} points this run")
 
 
 if __name__ == "__main__":

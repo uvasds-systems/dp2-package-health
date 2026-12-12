@@ -1,19 +1,16 @@
 name: 'package_health'
 version: '1.0.0'
 profile: 'package_health'
-model-paths: ["models"]
-analysis-paths: ["analyses"]
-test-paths: ["tests"]
-seed-paths: ["seeds"]
-macro-paths: ["macros"]
-snapshot-paths: ["snapshots"]
 
 clean-targets:         # directories to be removed by `dbt clean`
   - "target"
   - "dbt_packages"
 
+# Defaults for running dbt by hand. The flow passes both from main.py
+# (WINDOW_START, WINDOW_END) with --vars, so its runs always match the Python tasks.
 vars:
   window_start: '2024-01-01'
+  window_end: null   # null = window runs through the present
 
 models:
   package_health:

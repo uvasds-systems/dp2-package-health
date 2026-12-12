@@ -1,8 +1,15 @@
 version: 2
 
-# Bot rule (applied to commit authors, PR authors, and reviewers):
-#   is_bot = user.type = 'Bot' OR user.login LIKE '%[bot]'
+# Raw payloads are GitHub GraphQL nodes (Task 1). Bot rule, the GraphQL form of
+#   is_bot = user.type = 'Bot' OR user.login LIKE '%[bot]':
+#   PR authors and reviewers: author.__typename = 'Bot' OR author.login LIKE '%[bot]'
+#     (GraphQL drops the [bot] suffix from these logins, e.g. 'dependabot', so the
+#     __typename test does the work)
+#   Commit authors: author.user.login LIKE '%[bot]' (GitActor.user keeps the
+#     suffix, e.g. 'dependabot[bot]', and has no type field)
 # A null user (unlinked commit email, deleted account) gives is_bot = false.
+# Deleted accounts: GraphQL returns a null author; staging maps PR authors and
+# reviewers to 'ghost', the placeholder login the REST API uses.
 # Every staging model keeps the latest row per (repo, id) by fetched_at.
 
 models:
@@ -16,15 +23,15 @@ models:
         description: owner/name
         data_tests: [not_null]
       - name: sha
-        description: Commit SHA (natural key).
+        description: Commit SHA (natural key; GraphQL oid).
         data_tests: [not_null]
       - name: author_login
-        description: GitHub login of the commit author; null when the commit email isn't linked to an account.
+        description: author.user.login of the commit author; null when the commit email isn't linked to an account.
       - name: is_bot
         description: Bot rule applied to the commit author.
         data_tests: [not_null]
       - name: committed_at
-        description: commit.author.date (UTC).
+        description: authoredDate, the REST commit.author.date (UTC).
         data_tests: [not_null]
       - name: fetched_at
         description: When the landing file was fetched.
@@ -42,14 +49,14 @@ models:
         description: PR number (natural key within a repo).
         data_tests: [not_null]
       - name: author_login
-        description: user.login of the PR author.
+        description: author.login of the PR author; 'ghost' for deleted accounts.
       - name: is_bot
         description: Bot rule applied to the PR author.
         data_tests: [not_null]
       - name: author_association
-        description: author_association from GitHub at fetch time (OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, FIRST_TIME_CONTRIBUTOR, FIRST_TIMER, NONE).
+        description: authorAssociation from GitHub at fetch time (OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, FIRST_TIME_CONTRIBUTOR, FIRST_TIMER, NONE).
       - name: state
-        description: open or closed.
+        description: open or closed, from GraphQL state (OPEN -> open; CLOSED and MERGED -> closed).
         data_tests:
           - not_null
           - accepted_values:
@@ -82,13 +89,13 @@ models:
         description: owner/name
         data_tests: [not_null]
       - name: review_id
-        description: Review id (natural key).
+        description: Review databaseId (natural key; the REST review id).
         data_tests: [not_null]
       - name: pr_number
-        description: PR number, parsed from the trailing number of pull_request_url.
+        description: PR number, from the review's pullRequest.number.
         data_tests: [not_null]
       - name: reviewer_login
-        description: user.login of the reviewer; null for deleted accounts.
+        description: author.login of the reviewer; 'ghost' for deleted accounts.
       - name: is_bot
         description: Bot rule applied to the reviewer.
         data_tests: [not_null]
@@ -115,14 +122,14 @@ models:
         description: owner/name
         data_tests: [not_null]
       - name: release_id
-        description: Release id (natural key).
+        description: Release databaseId (natural key; the REST release id).
         data_tests: [not_null]
       - name: tag_name
-        description: Git tag of the release.
+        description: tagName, the git tag of the release.
       - name: published_at
         description: When the release was published (UTC).
         data_tests: [not_null]
       - name: prerelease
-        description: True for release candidates, betas, etc.
+        description: isPrerelease; true for release candidates, betas, etc.
       - name: fetched_at
         description: When the landing file was fetched.

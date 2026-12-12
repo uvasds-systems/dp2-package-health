@@ -1,3 +1,4 @@
+management*
 storage*
 github*
 CLAUDE.md
@@ -10,3 +11,8 @@ odometer.txt
 target/
 dbt_packages/
 .user.yml
+student-work/
+metadata/
+_DBT-OUTLIERS.md
+_ORAL-QUESTIONS.md
+_MODULE-USE.md

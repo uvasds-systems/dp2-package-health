@@ -3,16 +3,20 @@ version: 2
 sources:
   - name: raw
     description: >
-      Raw GitHub API records loaded into packages.duckdb by Task 2 (load_raw in main.py).
+      Raw GitHub GraphQL records loaded into packages.duckdb by Task 2 (load_raw in main.py).
       dbt does not load these tables; it only reads them. One row per record, with the
-      full GitHub JSON in `payload`.
+      GraphQL node as returned in `payload` (field names in camelCase).
     schema: main
     tables:
       - name: raw_commits
-        description: One row per commit (id = sha).
+        description: One row per default-branch commit (id = oid, the commit SHA).
       - name: raw_pull_requests
-        description: One row per pull request (id = number).
+        description: >
+          One row per pull request (id = number). The nested first page of reviews is
+          removed from the payload; those reviews are rows in raw_pr_reviews.
       - name: raw_pr_reviews
-        description: One row per PR review (id = review id).
+        description: >
+          One row per PR review (id = databaseId), for PRs created in the analysis window.
+          Each payload includes pullRequest.number.
       - name: raw_releases
-        description: One row per release (id = release id).
+        description: One row per release (id = databaseId).
